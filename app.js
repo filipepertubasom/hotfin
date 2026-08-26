@@ -1,6 +1,10 @@
-/* Caderneta — controle financeiro do casal.
-   Dados moram no celular (localStorage). O Google Drive é só a caixa de correio
-   entre os aparelhos: cada aparelho escreve o SEU arquivo e lê os dos outros. */
+/* Caderneta v2 — planejamento e controle financeiro do casal.
+   Dados no próprio aparelho. O Apps Script é só o correio entre os celulares.
+
+   Modelo: todo lançamento nasce previsto ou realizado.
+   - saldo das contas conta SÓ o realizado
+   - a projeção soma o previsto mês a mês
+   - gasto no cartão não mexe na conta; quem mexe é o pagamento da fatura */
 
 'use strict';
 
@@ -11,6 +15,7 @@ const uid = () => (crypto.randomUUID ? crypto.randomUUID()
 const now = () => Date.now();
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
 const BRL = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' });
 const money = c => BRL.format((c || 0) / 100);
@@ -24,26 +29,25 @@ const MES = ['janeiro', 'fevereiro', 'março', 'abril', 'maio', 'junho',
   'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro'];
 const DIAS = ['domingo', 'segunda', 'terça', 'quarta', 'quinta', 'sexta', 'sábado'];
 
-const todayISO = () => {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-};
+const pad2 = n => String(n).padStart(2, '0');
+const todayISO = () => { const d = new Date(); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; };
 const ymOf = iso => iso.slice(0, 7);
 const dayOf = iso => +iso.slice(8, 10);
 const parseISO = iso => new Date(+iso.slice(0, 4), +iso.slice(5, 7) - 1, +iso.slice(8, 10));
 const daysInMonth = ym => new Date(+ym.slice(0, 4), +ym.slice(5, 7), 0).getDate();
 const shiftYM = (ym, n) => {
   const d = new Date(+ym.slice(0, 4), +ym.slice(5, 7) - 1 + n, 1);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}`;
 };
+const ymDiff = (a, b) => (+b.slice(0, 4) - +a.slice(0, 4)) * 12 + (+b.slice(5, 7) - +a.slice(5, 7));
+const dateIn = (ym, day) => `${ym}-${pad2(Math.min(day, daysInMonth(ym)))}`;
 const ymLabel = ym => `${MES[+ym.slice(5, 7) - 1]} ${ym.slice(0, 4)}`;
 const ymShort = ym => `${MES[+ym.slice(5, 7) - 1].slice(0, 3)}/${ym.slice(2, 4)}`;
 const dateLabel = iso => {
-  const d = parseISO(iso);
   if (iso === todayISO()) return 'hoje';
   const y = new Date(); y.setDate(y.getDate() - 1);
-  const yi = `${y.getFullYear()}-${String(y.getMonth() + 1).padStart(2, '0')}-${String(y.getDate()).padStart(2, '0')}`;
-  if (iso === yi) return 'ontem';
+  if (iso === `${y.getFullYear()}-${pad2(y.getMonth() + 1)}-${pad2(y.getDate())}`) return 'ontem';
+  const d = parseISO(iso);
   return `${DIAS[d.getDay()].slice(0, 3)}, ${dayOf(iso)} ${MES[d.getMonth()].slice(0, 3)}`;
 };
 
@@ -57,22 +61,26 @@ function toast(msg) {
 }
 
 /* ========================= estado ========================= */
-const LS_DB = 'caderneta.db.v1';
+const LS_DB = 'caderneta.db.v2';
 const LS_CFG = 'caderneta.cfg.v1';
+const HORIZONTE = 12;           /* meses da projeção e teto da recorrência */
 
-/* Cada registro: {id, t:'tx'|'acct'|'cat'|'bud', updatedAt, deleted, ...campos} */
 let DB = { recs: {} };
 let CFG = {
-  deviceId: '', deviceName: '', who: 'Filipe', people: ['Filipe', 'Mariana'],
-  scriptUrl: '', pass: '', lastSeq: 0, pushedAt: 0, lastSync: 0, autoSync: true
+  schema: 0, deviceId: '', deviceName: '', who: 'Filipe', people: ['Filipe', 'Mariana'],
+  scriptUrl: '', pass: '', lastSeq: 0, pushedAt: 0, lastSync: 0, autoSync: true,
+  theme: 'auto'
 };
 
 function loadLocal() {
   try { DB = JSON.parse(localStorage.getItem(LS_DB)) || { recs: {} }; } catch (e) { DB = { recs: {} }; }
   if (!DB.recs) DB.recs = {};
   try { Object.assign(CFG, JSON.parse(localStorage.getItem(LS_CFG)) || {}); } catch (e) { }
-  if (!CFG.deviceId) { CFG.deviceId = uid().slice(0, 8); saveCfg(); }
-  if (!CFG.deviceName) { CFG.deviceName = 'Celular'; saveCfg(); }
+  if (!CFG.deviceId) CFG.deviceId = uid().slice(0, 8);
+  if (!CFG.deviceName) CFG.deviceName = 'Celular';
+  /* v1 -> v2: arquivo novo no servidor, então recomeça a contagem */
+  if (CFG.schema !== 2) { CFG.schema = 2; CFG.lastSeq = 0; CFG.pushedAt = 0; }
+  saveCfg();
 }
 const saveDB = () => localStorage.setItem(LS_DB, JSON.stringify(DB));
 const saveCfg = () => localStorage.setItem(LS_CFG, JSON.stringify(CFG));
@@ -81,9 +89,14 @@ function put(rec) {
   rec.updatedAt = now();
   if (!rec.id) rec.id = uid();
   DB.recs[rec.id] = rec;
-  saveDB();
-  scheduleSync();
+  saveDB(); scheduleSync();
   return rec;
+}
+function putMany(list) {
+  const t = now();
+  list.forEach(r => { r.updatedAt = t; if (!r.id) r.id = uid(); DB.recs[r.id] = r; });
+  saveDB(); scheduleSync();
+  return list;
 }
 function softDelete(id) {
   const r = DB.recs[id];
@@ -96,27 +109,26 @@ const byId = id => DB.recs[id];
 
 const txs = () => all('tx');
 const accts = () => all('acct').sort((a, b) => (a.ord ?? 0) - (b.ord ?? 0));
+const cards = () => accts().filter(a => a.kind === 'cartao');
+const banks = () => accts().filter(a => a.kind !== 'cartao');
 const cats = k => all('cat').filter(c => !k || c.kind === k).sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
 const acctName = id => byId(id)?.name || '—';
 const catName = id => byId(id)?.name || 'Sem categoria';
+const isCard = id => byId(id)?.kind === 'cartao';
 
-/* ---------- sementes ---------- */
 function seed() {
   if (Object.keys(DB.recs).length) return;
   const mk = (t, o) => { const r = { id: uid(), t, updatedAt: now(), deleted: false, ...o }; DB.recs[r.id] = r; return r; };
-  ['Dinheiro', 'Conta corrente'].forEach((n, i) =>
-    mk('acct', { name: n, kind: 'conta', ord: i, openCents: 0 }));
+  ['Conta corrente', 'Dinheiro'].forEach((n, i) => mk('acct', { name: n, kind: 'conta', ord: i, openCents: 0 }));
   mk('acct', { name: 'Cartão de crédito', kind: 'cartao', ord: 2, closeDay: 28, dueDay: 5, limitCents: 0 });
-  ['Mercado', 'Restaurante', 'Transporte', 'Combustível', 'Moradia', 'Contas de casa',
-    'Saúde', 'Educação', 'Lazer', 'Assinaturas', 'Vestuário', 'Pets', 'Presentes', 'Outros']
-    .forEach(n => mk('cat', { name: n, kind: 'out', budgetCents: 0 }));
+  ['Moradia', 'Mercado', 'Restaurante', 'Transporte', 'Combustível', 'Contas de casa',
+    'Saúde', 'Educação', 'Lazer', 'Assinaturas', 'Vestuário', 'Pets', 'Financiamento',
+    'Presentes', 'Outros'].forEach(n => mk('cat', { name: n, kind: 'out', budgetCents: 0 }));
   ['Salário', 'Extra', 'Reembolso', 'Rendimento'].forEach(n => mk('cat', { name: n, kind: 'in' }));
   saveDB();
 }
 
 /* ========================= merge ========================= */
-/* União por id, vence o updatedAt maior. Sem conflito de escrita porque
-   cada aparelho só escreve o próprio arquivo. */
 function mergeRecs(incoming) {
   let changed = 0;
   for (const r of incoming) {
@@ -128,15 +140,12 @@ function mergeRecs(incoming) {
   return changed;
 }
 
-/* ================= sincronizacao (via Google Apps Script) ================= */
-/* O script publicado guarda um JSON no Drive de quem o publicou e faz o merge.
-   O celular manda so o que mudou e recebe de volta o que os outros mudaram. */
-
+/* ========================= sincronização ========================= */
 let syncing = false, syncTimer = null;
 
 async function sync({ interactive = false } = {}) {
   if (syncing) return;
-  if (!CFG.scriptUrl) { if (interactive) toast('Falta o endereco do script em Ajustes.'); return; }
+  if (!CFG.scriptUrl) { if (interactive) toast('Falta o endereço do script em Ajustes.'); return; }
   syncing = true; paintSyncState();
   try {
     const pend = Object.values(DB.recs).filter(r => (r.updatedAt || 0) > (CFG.pushedAt || 0));
@@ -144,14 +153,13 @@ async function sync({ interactive = false } = {}) {
 
     const res = await fetch(CFG.scriptUrl, {
       method: 'POST',
-      /* text/plain evita o preflight de CORS, que o Apps Script nao responde */
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
       body: JSON.stringify({ pass: CFG.pass, since: CFG.lastSeq || 0, recs: pend })
     });
     if (!res.ok) throw new Error('o servidor respondeu ' + res.status);
     const j = await res.json();
     if (!j.ok) throw new Error(j.error === 'senha invalida'
-      ? 'Senha de sincronizacao errada.' : (j.error || 'erro no servidor'));
+      ? 'Senha de sincronização errada.' : (j.error || 'erro no servidor'));
 
     const recv = Array.isArray(j.recs) ? j.recs : [];
     const n = mergeRecs(recv);
@@ -162,7 +170,7 @@ async function sync({ interactive = false } = {}) {
     CFG.lastSync = now();
     saveCfg();
 
-    if (n) { render(); toast(`Sincronizado \u2014 ${n} atualiza\u00e7${n > 1 ? '\u00f5es' : '\u00e3o'} recebida${n > 1 ? 's' : ''}.`); }
+    if (n) { render(); toast(`Sincronizado — ${n} atualizaç${n > 1 ? 'ões' : 'ão'} recebida${n > 1 ? 's' : ''}.`); }
     else if (interactive) toast('Sincronizado. Tudo em dia.');
   } catch (e) {
     console.error(e);
@@ -171,7 +179,6 @@ async function sync({ interactive = false } = {}) {
     syncing = false; paintSyncState();
   }
 }
-
 function scheduleSync() {
   if (!CFG.autoSync || !CFG.scriptUrl) return;
   clearTimeout(syncTimer);
@@ -180,45 +187,112 @@ function scheduleSync() {
 function paintSyncState() { if (state.tab === 'ajustes') renderAjustes(); }
 
 /* ========================= cálculos ========================= */
+const isDone = t => t.status !== 'plan';
+
 function txOfMonth(ym) {
   return txs().filter(t => ymOf(t.date) === ym)
     .sort((a, b) => b.date.localeCompare(a.date) || b.updatedAt - a.updatedAt);
 }
+/* totais do mês: gasto no cartão conta como despesa do mês (regime de competência
+   do seu bolso), mas não mexe em saldo de conta. */
 function totals(list) {
-  let i = 0, o = 0;
-  for (const t of list) { if (t.kind === 'in') i += t.cents; else if (t.kind === 'out') o += t.cents; }
-  return { in: i, out: o, net: i - o };
+  let i = 0, o = 0, pi = 0, po = 0;
+  for (const t of list) {
+    if (t.kind === 'in') { if (isDone(t)) i += t.cents; else pi += t.cents; }
+    else if (t.kind === 'out') { if (isDone(t)) o += t.cents; else po += t.cents; }
+  }
+  return { in: i, out: o, planIn: pi, planOut: po, net: i - o, netAll: (i + pi) - (o + po) };
 }
-/* saldo de uma conta: aporte inicial + entradas - saídas (transferências entram/saem) */
+
+/* saldo de uma conta: só o que já aconteceu */
 function acctBalance(id) {
   const a = byId(id); if (!a) return 0;
   let b = a.openCents || 0;
   for (const t of txs()) {
+    if (!isDone(t)) continue;
     if (t.kind === 'in' && t.acct === id) b += t.cents;
     if (t.kind === 'out' && t.acct === id) b -= t.cents;
     if (t.kind === 'xfer') { if (t.acct === id) b -= t.cents; if (t.to === id) b += t.cents; }
+    if (t.kind === 'pay' && t.acct === id) b -= t.cents;   /* pagamento de fatura */
   }
   return b;
 }
-/* competência da fatura: gastos até o dia de fechamento caem na fatura do mês */
+const saldoContas = () => banks().reduce((s, a) => s + acctBalance(a.id), 0);
+
+/* ---------- cartão ---------- */
+/* competência: compra até o dia de fechamento cai na fatura do próprio mês */
 function faturaYM(a, iso) {
-  const close = a.closeDay || 28;
-  return dayOf(iso) <= close ? ymOf(iso) : shiftYM(ymOf(iso), 1);
+  return dayOf(iso) <= (a.closeDay || 28) ? ymOf(iso) : shiftYM(ymOf(iso), 1);
 }
-function faturaTotal(a, ym) {
+/* em que mês a fatura de competência C é paga */
+function venceYM(a, ym) {
+  return (a.dueDay || 5) > (a.closeDay || 28) ? ym : shiftYM(ym, 1);
+}
+const venceISO = (a, ym) => dateIn(venceYM(a, ym), a.dueDay || 5);
+
+/* quanto foi lançado na fatura; onlyDone ignora o que ainda é previsão */
+function faturaTotal(a, ym, onlyDone) {
   let s = 0;
   for (const t of txs()) {
     if (t.acct !== a.id) continue;
+    if (t.kind !== 'out' && t.kind !== 'in') continue;
+    if (onlyDone && !isDone(t)) continue;
     if (faturaYM(a, t.date) !== ym) continue;
-    if (t.kind === 'out') s += t.cents; else if (t.kind === 'in') s -= t.cents;
+    s += t.kind === 'out' ? t.cents : -t.cents;
   }
   return s;
 }
+function faturaPaga(a, ym) {
+  let s = 0;
+  for (const t of txs()) if (t.kind === 'pay' && t.to === a.id && t.faturaYM === ym && isDone(t)) s += t.cents;
+  return s;
+}
+const faturaAberta = (a, ym) => faturaTotal(a, ym, false) - faturaPaga(a, ym);
+
+/* ---------- projeção ---------- */
+/* Para cada mês: entra o previsto, sai o previsto, e vencem as faturas do cartão.
+   O mês corrente parte do saldo real de hoje. */
+function projetar(meses = HORIZONTE) {
+  const base = ymOf(todayISO());
+  let saldo = saldoContas();
+  const out = [];
+  for (let k = 0; k < meses; k++) {
+    const ym = shiftYM(base, k);
+    let ent = 0, sai = 0, fat = 0;
+
+    for (const t of txs()) {
+      if (isDone(t)) continue;
+      if (ymOf(t.date) !== ym) continue;
+      if (t.kind === 'in') ent += t.cents;
+      else if (t.kind === 'out') { if (!isCard(t.acct)) sai += t.cents; }
+      else if (t.kind === 'xfer' || t.kind === 'pay') { /* não altera o total das contas */ }
+    }
+    for (const a of cards()) {
+      /* qual competência vence neste mês */
+      const comp = (a.dueDay || 5) > (a.closeDay || 28) ? ym : shiftYM(ym, -1);
+      const aberto = faturaAberta(a, comp);
+      if (aberto > 0) fat += aberto;
+    }
+
+    const ini = saldo;
+    saldo = ini + ent - sai - fat;
+    out.push({ ym, ini, ent, sai, fat, fim: saldo });
+  }
+  return out;
+}
+
+/* ========================= tema ========================= */
+const mq = window.matchMedia('(prefers-color-scheme: dark)');
+function applyTheme() {
+  const dark = CFG.theme === 'dark' || (CFG.theme === 'auto' && mq.matches);
+  document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+  const tc = $('#tc'); if (tc) tc.setAttribute('content', dark ? '#171C1A' : '#F5F6F4');
+}
+mq.addEventListener?.('change', () => { if (CFG.theme === 'auto') applyTheme(); });
 
 /* ========================= navegação ========================= */
-const state = { tab: 'mes', ym: todayISO().slice(0, 7), selDay: 0, who: 'todos', q: '' };
-
-const TITLES = { mes: 'Mês', extrato: 'Extrato', contas: 'Contas', ajustes: 'Ajustes' };
+const state = { tab: 'mes', ym: todayISO().slice(0, 7), selDay: 0, who: 'todos', q: '', filtro: 'todos' };
+const TITLES = { mes: 'Mês', extrato: 'Extrato', projecao: 'Projeção', contas: 'Contas', ajustes: 'Ajustes' };
 
 function go(tab) {
   state.tab = tab;
@@ -227,17 +301,48 @@ function go(tab) {
   document.querySelectorAll('.view').forEach(v => v.classList.remove('on'));
   $('#v-' + tab).classList.add('on');
   $('#vtitle').textContent = TITLES[tab];
-  $('#monthbar').classList.toggle('hide', tab === 'ajustes');
+  $('#monthbar').classList.toggle('hide', tab === 'ajustes' || tab === 'projecao');
   window.scrollTo({ top: 0 });
   render();
 }
-
 function render() {
-  if (state.tab === 'mes') renderMes();
-  else if (state.tab === 'extrato') renderExtrato();
-  else if (state.tab === 'contas') renderContas();
-  else renderAjustes();
+  ({ mes: renderMes, extrato: renderExtrato, projecao: renderProjecao,
+     contas: renderContas, ajustes: renderAjustes }[state.tab])();
   $('#mlabel').textContent = ymLabel(state.ym).replace(/^./, c => c.toUpperCase());
+}
+
+/* ========================= linha de lançamento ========================= */
+const CHECK = '<svg viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>';
+const SETA = '<svg viewBox="0 0 24 24"><path d="M4 12h16M14 6l6 6-6 6"/></svg>';
+
+function rowTx(x) {
+  const done = isDone(x);
+  const sign = x.kind === 'in' ? 'i' : x.kind === 'out' ? 'o' : 'x';
+  const label = x.kind === 'pay'
+    ? `Fatura ${acctName(x.to)} · ${ymShort(x.faturaYM || ymOf(x.date))}`
+    : x.kind === 'xfer' ? `${acctName(x.acct)} → ${acctName(x.to)}` : catName(x.cat);
+  const sub = [x.note, (x.kind === 'xfer' || x.kind === 'pay') ? '' : acctName(x.acct), x.who]
+    .filter(Boolean).join(' · ');
+  const pre = x.kind === 'in' ? '+' : (x.kind === 'out' || x.kind === 'pay') ? '−' : '';
+  return `<div class="row${done ? '' : ' plan'}">
+    <button class="mark ${done ? 'done ' + sign : ''}" data-toggle="${x.id}"
+      aria-label="${done ? 'Marcar como previsto' : 'Marcar como feito'}">${x.kind === 'in' ? CHECK : x.kind === 'out' || x.kind === 'pay' ? CHECK : SETA}</button>
+    <button class="mid" data-open="${x.id}" style="text-align:left;background:none">
+      <span class="t1" style="display:block">${esc(label)}${x.serie ? '<span class="pill">série</span>' : ''}</span>
+      <span class="t2" style="display:block">${esc(sub)}</span>
+    </button>
+    <button class="amt ${sign}" data-open="${x.id}">${pre}${bare(x.cents)}</button>
+  </div>`;
+}
+function wireRows(root) {
+  root.querySelectorAll('[data-toggle]').forEach(b => b.onclick = e => {
+    e.stopPropagation();
+    const t = byId(b.dataset.toggle); if (!t) return;
+    t.status = isDone(t) ? 'plan' : 'done';
+    put(t); render();
+    toast(isDone(t) ? 'Marcado como feito.' : 'Voltou para previsto.');
+  });
+  root.querySelectorAll('[data-open]').forEach(b => b.onclick = () => openEntry(byId(b.dataset.open)));
 }
 
 /* ========================= view: mês ========================= */
@@ -245,18 +350,17 @@ function renderMes() {
   const list = txOfMonth(state.ym);
   const t = totals(list);
   const dim = daysInMonth(state.ym);
-
-  const perDay = Array.from({ length: dim + 1 }, () => ({ i: 0, o: 0 }));
-  for (const x of list) {
-    const d = dayOf(x.date);
-    if (x.kind === 'in') perDay[d].i += x.cents;
-    else if (x.kind === 'out') perDay[d].o += x.cents;
-  }
-  const peak = Math.max(1, ...perDay.map(d => Math.max(d.i, d.o)));
-  const H = 20;
   const td = todayISO();
   const isCur = ymOf(td) === state.ym;
 
+  const perDay = Array.from({ length: dim + 1 }, () => ({ i: 0, o: 0 }));
+  for (const x of list) {
+    if (x.kind !== 'in' && x.kind !== 'out') continue;
+    const d = dayOf(x.date);
+    if (x.kind === 'in') perDay[d].i += x.cents; else perDay[d].o += x.cents;
+  }
+  const peak = Math.max(1, ...perDay.map(d => Math.max(d.i, d.o)));
+  const H = 18;
   let fita = '';
   for (let d = 1; d <= dim; d++) {
     const p = perDay[d];
@@ -270,171 +374,204 @@ function renderMes() {
       </span><span class="n">${d}</span></button>`;
   }
 
-  /* categorias por gasto */
   const byCat = {};
   for (const x of list) if (x.kind === 'out') byCat[x.cat] = (byCat[x.cat] || 0) + x.cents;
   const catRows = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
+  const totOut = t.out + t.planOut;
 
   const catHTML = catRows.length ? catRows.map(([cid, v]) => {
     const c = byId(cid);
     const bud = c?.budgetCents || 0;
-    const pct = bud ? Math.min(100, Math.round(v / bud * 100)) : Math.round(v / Math.max(1, t.out) * 100);
+    const pct = bud ? Math.min(100, Math.round(v / bud * 100)) : Math.round(v / Math.max(1, totOut) * 100);
     const over = bud && v > bud;
     return `<div class="catline">
       <div class="h"><span class="nm">${esc(catName(cid))}</span><span class="vv">${money(v)}</span></div>
       <div class="track"><i style="width:${pct}%" class="${over ? 'over' : ''}"></i></div>
-      <div class="sub">${bud
-        ? (over ? `${money(v - bud)} acima do limite de ${money(bud)}` : `${pct}% do limite de ${money(bud)}`)
-        : `${pct}% dos gastos do mês`}</div>
-    </div>`;
-  }).join('') : `<div class="empty"><div class="e1">Mês em branco</div><div class="e2">Toque no + para lançar o primeiro gasto.</div></div>`;
+      <div class="sub">${bud ? (over ? `${money(v - bud)} acima do limite` : `${pct}% do limite de ${money(bud)}`)
+      : `${pct}% dos gastos do mês`}</div></div>`;
+  }).join('') : `<div class="empty"><div class="e1">Mês em branco</div><div class="e2">Toque no + para cadastrar o que já está planejado.</div></div>`;
 
-  const recent = list.slice(0, 5);
+  const pend = list.filter(x => !isDone(x)).sort((a, b) => a.date.localeCompare(b.date));
 
   $('#v-mes').innerHTML = `
     <div class="card hero">
-      <div class="lbl">Resultado de ${ymLabel(state.ym)}</div>
+      <div class="lbl">Realizado em ${ymLabel(state.ym)}</div>
       <div class="big num ${t.net < 0 ? 'neg' : 'pos'}">${money(t.net)}</div>
       <div class="split">
-        <div class="in-b"><div class="k">Entrou</div><div class="v">${money(t.in)}</div></div>
-        <div class="out-b"><div class="k">Saiu</div><div class="v">${money(t.out)}</div></div>
-        <div><div class="k">Por dia</div><div class="v">${moneyShort(Math.round(t.out / (isCur ? dayOf(td) : dim)))}</div></div>
+        <div class="in-b"><div class="k">Entrou</div><div class="v">${bare(t.in)}</div></div>
+        <div class="out-b"><div class="k">Saiu</div><div class="v">${bare(t.out)}</div></div>
+        <div class="ac-b"><div class="k">Com previsto</div><div class="v">${bare(t.netAll)}</div></div>
       </div>
       <div class="fita-wrap">
         <div class="fita" id="fita">${fita}</div>
-        <div class="note" id="fita-note">${state.selDay
-      ? `Dia ${state.selDay}: ${money(perDay[state.selDay].o)} em gastos · <button class="link" id="clear-day" style="color:var(--slate);font-weight:600">ver tudo</button>`
-      : 'Cada coluna é um dia. Toque para filtrar o extrato.'}</div>
+        <div class="note">${state.selDay
+      ? `Dia ${state.selDay}: ${money(perDay[state.selDay].o)} em gastos · <button id="clear-day" style="color:var(--accent);font-weight:600">ver o mês</button>`
+      : 'Cada coluna é um dia. Toque para filtrar.'}</div>
       </div>
     </div>
+
+    ${pend.length ? `<div class="sect">
+      <div class="sect-h"><h2>A acontecer</h2><span class="link">${pend.length}</span></div>
+      <div class="rows" id="pend">${pend.slice(0, 8).map(rowTx).join('')}</div>
+      <p class="note">Toque no círculo à esquerda quando pagar ou receber.</p>
+    </div>` : ''}
 
     <div class="sect">
       <div class="sect-h"><h2>Para onde foi</h2><span class="link">${catRows.length} categoria${catRows.length === 1 ? '' : 's'}</span></div>
       <div class="rows">${catHTML}</div>
-    </div>
+    </div>`;
 
-    ${recent.length ? `<div class="sect">
-      <div class="sect-h"><h2>Últimos lançamentos</h2><button class="link" id="see-all">ver extrato</button></div>
-      <div class="rows">${recent.map(rowTx).join('')}</div>
-    </div>` : ''}
-  `;
-
-  const fitaEl = $('#fita');
-  fitaEl?.querySelectorAll('.day').forEach(b => b.onclick = () => {
+  const f = $('#fita');
+  f?.querySelectorAll('.day').forEach(b => b.onclick = () => {
     const d = +b.dataset.day;
     state.selDay = state.selDay === d ? 0 : d;
-    renderMes();
+    if (state.selDay) { go('extrato'); } else renderMes();
   });
-  if (isCur && !state.selDay && fitaEl) {
-    const el = fitaEl.querySelector('.today');
-    if (el) fitaEl.scrollLeft = Math.max(0, el.offsetLeft - fitaEl.clientWidth / 2);
-  }
+  if (isCur && f) { const el = f.querySelector('.today'); if (el) f.scrollLeft = Math.max(0, el.offsetLeft - f.clientWidth / 2); }
   $('#clear-day')?.addEventListener('click', () => { state.selDay = 0; renderMes(); });
-  $('#see-all')?.addEventListener('click', () => go('extrato'));
-  $('#v-mes').querySelectorAll('.row[data-id]').forEach(r =>
-    r.onclick = () => openEntry(byId(r.dataset.id)));
-}
-
-function rowTx(x) {
-  const sign = x.kind === 'in' ? 'i' : x.kind === 'out' ? 'o' : '';
-  const label = x.kind === 'xfer' ? `${acctName(x.acct)} → ${acctName(x.to)}` : catName(x.cat);
-  const sub = [x.note, x.kind === 'xfer' ? '' : acctName(x.acct), x.who].filter(Boolean).join(' · ');
-  const pre = x.kind === 'in' ? '+' : x.kind === 'out' ? '−' : '';
-  return `<button class="row" data-id="${x.id}">
-    <span class="ic ${sign}">${x.kind === 'in' ? '↓' : x.kind === 'out' ? '↑' : '⇄'}</span>
-    <span class="mid"><span class="t1">${esc(label)}</span><span class="t2">${esc(sub)}</span></span>
-    <span class="amt ${sign}">${pre}${bare(x.cents)}</span>
-  </button>`;
+  wireRows($('#v-mes'));
 }
 
 /* ========================= view: extrato ========================= */
 function renderExtrato() {
   let list = txOfMonth(state.ym);
   if (state.selDay) list = list.filter(x => dayOf(x.date) === state.selDay);
+  if (state.filtro === 'plan') list = list.filter(x => !isDone(x));
+  if (state.filtro === 'done') list = list.filter(isDone);
   if (state.who !== 'todos') list = list.filter(x => x.who === state.who);
   if (state.q) {
     const q = state.q.toLowerCase();
     list = list.filter(x => (x.note || '').toLowerCase().includes(q)
-      || catName(x.cat).toLowerCase().includes(q)
-      || acctName(x.acct).toLowerCase().includes(q));
+      || catName(x.cat).toLowerCase().includes(q) || acctName(x.acct).toLowerCase().includes(q));
   }
 
   const groups = {};
   for (const x of list) (groups[x.date] ||= []).push(x);
 
-  const people = ['todos', ...CFG.people];
-  const chips = people.map(p =>
-    `<button class="chip" data-who="${esc(p)}" aria-pressed="${state.who === p}">${p === 'todos' ? 'Todos' : esc(p)}</button>`).join('')
-    + (state.selDay ? `<button class="chip" data-clearday aria-pressed="true">Dia ${state.selDay} ✕</button>` : '');
+  const fchips = [['todos', 'Tudo'], ['plan', 'Previsto'], ['done', 'Realizado']]
+    .map(([k, l]) => `<button class="chip" data-f="${k}" aria-pressed="${state.filtro === k}">${l}</button>`).join('');
+  const pchips = ['todos', ...CFG.people]
+    .map(p => `<button class="chip" data-who="${esc(p)}" aria-pressed="${state.who === p}">${p === 'todos' ? 'Todos' : esc(p)}</button>`).join('');
 
   const body = Object.keys(groups).length ? Object.entries(groups).map(([d, arr]) => {
     const tt = totals(arr);
-    return `<div class="daysep"><span>${dateLabel(d)}</span><span class="s">${tt.net >= 0 ? '+' : '−'}${money(Math.abs(tt.net))}</span></div>
+    return `<div class="daysep"><span>${dateLabel(d)}</span><span class="s">${tt.netAll >= 0 ? '+' : '−'}${bare(Math.abs(tt.netAll))}</span></div>
       <div class="rows">${arr.map(rowTx).join('')}</div>`;
   }).join('') : `<div class="empty"><div class="e1">Nada por aqui</div><div class="e2">Nenhum lançamento com esses filtros.</div></div>`;
 
   const t = totals(list);
   $('#v-extrato').innerHTML = `
-    <div class="field" style="margin-top:6px">
-      <input id="q" type="search" placeholder="Buscar por categoria, conta ou observação" value="${esc(state.q)}">
+    <div class="field" style="margin-top:5px">
+      <input id="q" type="search" placeholder="Buscar categoria, conta ou observação" value="${esc(state.q)}">
     </div>
-    <div class="chips">${chips}</div>
-    <div class="card" style="display:flex;justify-content:space-between;align-items:center">
-      <span style="font-size:13px;color:var(--muted)">${list.length} lançamento${list.length === 1 ? '' : 's'}</span>
-      <span class="num" style="font-size:15px;font-weight:500">${money(t.net)}</span>
+    <div class="chips">${fchips}${state.selDay ? `<button class="chip" data-clearday aria-pressed="true">Dia ${state.selDay} ✕</button>` : ''}</div>
+    <div class="chips">${pchips}</div>
+    <div class="card" style="display:flex;justify-content:space-between;align-items:center;padding:10px 13px">
+      <span style="font-size:12px;color:var(--muted)">${list.length} lançamento${list.length === 1 ? '' : 's'}</span>
+      <span class="num" style="font-size:14px;font-weight:600">${money(t.netAll)}</span>
     </div>
     ${body}`;
 
   const q = $('#q');
   q.oninput = () => { state.q = q.value; const p = q.selectionStart; renderExtrato(); const n = $('#q'); n.focus(); n.setSelectionRange(p, p); };
-  $('#v-extrato').querySelectorAll('[data-who]').forEach(b =>
-    b.onclick = () => { state.who = b.dataset.who; renderExtrato(); });
-  $('#v-extrato').querySelector('[data-clearday]')?.addEventListener('click',
-    () => { state.selDay = 0; renderExtrato(); });
-  $('#v-extrato').querySelectorAll('.row[data-id]').forEach(r =>
-    r.onclick = () => openEntry(byId(r.dataset.id)));
+  $('#v-extrato').querySelectorAll('[data-f]').forEach(b => b.onclick = () => { state.filtro = b.dataset.f; renderExtrato(); });
+  $('#v-extrato').querySelectorAll('[data-who]').forEach(b => b.onclick = () => { state.who = b.dataset.who; renderExtrato(); });
+  $('#v-extrato').querySelector('[data-clearday]')?.addEventListener('click', () => { state.selDay = 0; renderExtrato(); });
+  wireRows($('#v-extrato'));
+}
+
+/* ========================= view: projeção ========================= */
+function renderProjecao() {
+  const p = projetar(HORIZONTE);
+  const menor = p.reduce((m, x) => x.fim < m.fim ? x : m, p[0]);
+  const maxAbs = Math.max(1, ...p.map(x => Math.abs(x.fim)));
+  const spark = p.map(x => {
+    const h = Math.max(2, Math.round(Math.abs(x.fim) / maxAbs * 32));
+    return `<i class="${x.fim < 0 ? 'neg' : ''}" style="height:${h}px" title="${ymShort(x.ym)}"></i>`;
+  }).join('');
+
+  const rows = p.map((x, k) => `
+    <button class="pm${k === 0 ? ' now' : ''}" data-ym="${x.ym}">
+      <span class="mn">${ymShort(x.ym)}</span>
+      <span class="flow">
+        <span class="l1">+${bare(x.ent)} · −${bare(x.sai)}${x.fat ? ` · fatura ${bare(x.fat)}` : ''}</span>
+      </span>
+      <span class="sal ${x.fim < 0 ? 'neg' : ''}">${bare(x.fim)}</span>
+    </button>`).join('');
+
+  $('#v-projecao').innerHTML = `
+    <div class="card hero">
+      <div class="lbl">Saldo hoje nas contas</div>
+      <div class="big num ${saldoContas() < 0 ? 'neg' : ''}">${money(saldoContas())}</div>
+      <div class="spark">${spark}</div>
+      <div class="split">
+        <div class="${menor.fim < 0 ? 'out-b' : 'ac-b'}"><div class="k">Pior mês</div>
+          <div class="v">${ymShort(menor.ym)} · ${bare(menor.fim)}</div></div>
+        <div class="ac-b"><div class="k">Em ${HORIZONTE} meses</div><div class="v">${bare(p[p.length - 1].fim)}</div></div>
+      </div>
+    </div>
+    <div class="sect">
+      <div class="sect-h"><h2>Saldo esperado</h2><span class="link">fim de cada mês</span></div>
+      <div class="rows proj">${rows}</div>
+      <p class="note">Parte do saldo real de hoje e aplica o que ainda está previsto. Faturas de cartão entram sozinhas no mês em que vencem.</p>
+    </div>`;
+
+  $('#v-projecao').querySelectorAll('[data-ym]').forEach(b => b.onclick = () => {
+    state.ym = b.dataset.ym; state.selDay = 0; state.filtro = 'todos'; go('extrato');
+  });
 }
 
 /* ========================= view: contas ========================= */
 function renderContas() {
-  const list = accts();
-  const rows = list.map(a => {
+  const rows = accts().map(a => {
     if (a.kind === 'cartao') {
-      const f = faturaTotal(a, state.ym);
-      const pct = a.limitCents ? Math.min(100, Math.round(f / a.limitCents * 100)) : 0;
-      return `<button class="row" data-acct="${a.id}">
-        <span class="ic">▭</span>
-        <span class="mid"><span class="t1">${esc(a.name)}</span>
-          <span class="t2">fatura ${ymShort(state.ym)} · fecha dia ${a.closeDay || 28}, vence dia ${a.dueDay || 5}${a.limitCents ? ` · ${pct}% do limite` : ''}</span></span>
-        <span class="amt o">${bare(f)}</span></button>`;
+      const tot = faturaTotal(a, state.ym, false);
+      const pago = faturaPaga(a, state.ym);
+      const aberto = tot - pago;
+      const prev = tot - faturaTotal(a, state.ym, true);
+      const pct = a.limitCents ? Math.min(100, Math.round(tot / a.limitCents * 100)) : 0;
+      const sub = [
+        `vence ${dayOf(venceISO(a, state.ym))}/${venceYM(a, state.ym).slice(5, 7)}`,
+        pago ? `pago ${bare(pago)}` : null,
+        prev ? `${bare(prev)} previsto` : null,
+        a.limitCents ? `${pct}% do limite` : null
+      ].filter(Boolean).join(' · ');
+      return `<div class="row">
+        <button class="mid" data-acct="${a.id}" style="text-align:left;background:none">
+          <span class="t1" style="display:block">${esc(a.name)}</span>
+          <span class="t2" style="display:block">${sub}</span></button>
+        <button class="amt ${aberto > 0 ? 'o' : ''}" data-acct="${a.id}">${bare(aberto)}</button>
+        ${aberto > 0 ? `<button class="chip sm" data-pay="${a.id}" style="margin-left:6px">Pagar</button>` : ''}
+      </div>`;
     }
     const b = acctBalance(a.id);
     return `<button class="row" data-acct="${a.id}">
-      <span class="ic">${a.name.toLowerCase().includes('dinheiro') ? '◈' : '▤'}</span>
-      <span class="mid"><span class="t1">${esc(a.name)}</span><span class="t2">saldo atual</span></span>
+      <span class="mid"><span class="t1">${esc(a.name)}</span><span class="t2">saldo realizado</span></span>
       <span class="amt ${b < 0 ? 'o' : ''}">${bare(b)}</span></button>`;
   }).join('');
 
-  const patrimonio = list.filter(a => a.kind !== 'cartao').reduce((s, a) => s + acctBalance(a.id), 0);
-  const faturas = list.filter(a => a.kind === 'cartao').reduce((s, a) => s + faturaTotal(a, state.ym), 0);
+  const faturas = cards().reduce((s, a) => s + Math.max(0, faturaAberta(a, state.ym)), 0);
+  const saldo = saldoContas();
 
   $('#v-contas').innerHTML = `
     <div class="card hero">
       <div class="lbl">Saldo somado das contas</div>
-      <div class="big num ${patrimonio < 0 ? 'neg' : ''}">${money(patrimonio)}</div>
+      <div class="big num ${saldo < 0 ? 'neg' : ''}">${money(saldo)}</div>
       <div class="split">
-        <div class="out-b"><div class="k">Faturas ${ymShort(state.ym)}</div><div class="v">${money(faturas)}</div></div>
-        <div><div class="k">Sobra</div><div class="v">${money(patrimonio - faturas)}</div></div>
+        <div class="out-b"><div class="k">Faturas ${ymShort(state.ym)}</div><div class="v">${bare(faturas)}</div></div>
+        <div class="ac-b"><div class="k">Depois de pagar</div><div class="v">${bare(saldo - faturas)}</div></div>
       </div>
     </div>
     <div class="sect">
-      <div class="sect-h"><h2>Suas contas</h2></div>
+      <div class="sect-h"><h2>Contas e cartões</h2></div>
       <div class="rows">${rows || '<div class="empty"><div class="e2">Nenhuma conta cadastrada.</div></div>'}</div>
     </div>
     <div class="sect"><button class="btn ghost" id="add-acct">Adicionar conta ou cartão</button></div>`;
 
   $('#v-contas').querySelectorAll('[data-acct]').forEach(b =>
     b.onclick = () => openAcct(byId(b.dataset.acct)));
+  $('#v-contas').querySelectorAll('[data-pay]').forEach(b =>
+    b.onclick = e => { e.stopPropagation(); openPay(byId(b.dataset.pay), state.ym); });
   $('#add-acct').onclick = () => openAcct(null);
 }
 
@@ -444,10 +581,17 @@ function renderAjustes() {
   const last = CFG.lastSync
     ? new Date(CFG.lastSync).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
     : 'nunca';
-  const nRec = Object.keys(DB.recs).length;
+  const TL = { auto: 'automático', light: 'claro', dark: 'escuro' };
 
   $('#v-ajustes').innerHTML = `
-    <div class="sect" style="margin-top:8px">
+    <div class="sect" style="margin-top:6px">
+      <div class="sect-h"><h2>Aparência</h2></div>
+      <div class="rows"><button class="set-row" id="s-theme">
+        <div><div class="k">Tema</div><div class="d">automático segue o celular</div></div>
+        <span class="v">${TL[CFG.theme]}</span></button></div>
+    </div>
+
+    <div class="sect">
       <div class="sect-h"><h2>Sincronizar</h2></div>
       <div class="rows">
         <div class="set-row">
@@ -457,39 +601,32 @@ function renderAjustes() {
         </div>
         <button class="set-row" id="s-url">
           <div><div class="k">Endereço do script</div><div class="d">a URL que o Apps Script gerou</div></div>
-          <span class="v">${CFG.scriptUrl ? '…' + CFG.scriptUrl.slice(-14) : 'definir'}</span>
-        </button>
+          <span class="v">${CFG.scriptUrl ? '…' + CFG.scriptUrl.slice(-12) : 'definir'}</span></button>
         <button class="set-row" id="s-pass">
-          <div><div class="k">Senha de sincronização</div><div class="d">a mesma nos dois celulares</div></div>
-          <span class="v">${CFG.pass ? '••••••••' : 'definir'}</span>
-        </button>
+          <div><div class="k">Senha</div><div class="d">a mesma nos dois celulares</div></div>
+          <span class="v">${CFG.pass ? '••••••••' : 'definir'}</span></button>
         <button class="set-row" id="s-device">
           <div><div class="k">Nome deste aparelho</div><div class="d">só para você se localizar</div></div>
-          <span class="v">${esc(CFG.deviceName)}</span>
-        </button>
+          <span class="v">${esc(CFG.deviceName)}</span></button>
         <button class="set-row" id="s-auto">
           <div><div class="k">Sincronizar sozinho</div><div class="d">15s depois de cada alteração</div></div>
-          <span class="v">${CFG.autoSync ? 'ligado' : 'desligado'}</span>
-        </button>
+          <span class="v">${CFG.autoSync ? 'ligado' : 'desligado'}</span></button>
       </div>
-      <div style="margin-top:10px">
+      <div style="margin-top:9px">
         <button class="btn" id="s-sync">${syncing ? 'Sincronizando…' : 'Sincronizar agora'}</button>
         <button class="btn ghost" id="s-reset">Baixar tudo de novo</button>
       </div>
-      <p class="note">Os dados moram neste aparelho. O script guarda uma cópia no Drive de quem o publicou, e é por ela que os dois celulares se encontram.</p>
     </div>
 
     <div class="sect">
       <div class="sect-h"><h2>Quem lança</h2></div>
       <div class="rows">
         <button class="set-row" id="s-people">
-          <div><div class="k">Pessoas</div><div class="d">usadas na hora de lançar</div></div>
-          <span class="v">${CFG.people.map(esc).join(', ')}</span>
-        </button>
+          <div><div class="k">Pessoas</div><div class="d">separadas por vírgula</div></div>
+          <span class="v">${CFG.people.map(esc).join(', ')}</span></button>
         <button class="set-row" id="s-who">
-          <div><div class="k">Padrão neste aparelho</div><div class="d">já vem marcado</div></div>
-          <span class="v">${esc(CFG.who)}</span>
-        </button>
+          <div><div class="k">Padrão neste aparelho</div><div class="d">já vem marcado ao lançar</div></div>
+          <span class="v">${esc(CFG.who)}</span></button>
       </div>
     </div>
 
@@ -498,38 +635,38 @@ function renderAjustes() {
       <div class="rows">
         <button class="set-row" id="s-cats-out">
           <div><div class="k">Categorias de gasto</div><div class="d">e o limite mensal de cada uma</div></div>
-          <span class="v">${cats('out').length}</span>
-        </button>
+          <span class="v">${cats('out').length}</span></button>
         <button class="set-row" id="s-cats-in">
           <div><div class="k">Categorias de entrada</div><div class="d">salário, extras, reembolsos</div></div>
-          <span class="v">${cats('in').length}</span>
-        </button>
+          <span class="v">${cats('in').length}</span></button>
       </div>
     </div>
 
     <div class="sect">
       <div class="sect-h"><h2>Backup</h2></div>
-      <div class="rows">
-        <div class="set-row"><div><div class="k">Registros guardados</div>
-          <div class="d">lançamentos, contas, categorias</div></div><span class="v">${nRec}</span></div>
-      </div>
-      <div style="margin-top:10px">
+      <div class="rows"><div class="set-row">
+        <div><div class="k">Registros guardados</div><div class="d">lançamentos, contas, categorias</div></div>
+        <span class="v">${Object.keys(DB.recs).length}</span></div></div>
+      <div style="margin-top:9px">
         <button class="btn ghost" id="s-export">Baixar cópia em JSON</button>
         <button class="btn ghost" id="s-import">Restaurar de um arquivo</button>
         <button class="btn danger" id="s-wipe">Apagar tudo deste aparelho</button>
       </div>
-      <p class="note">Apagar aqui não apaga do servidor: na próxima sincronização os dados voltam. Para zerar de verdade, apague também o arquivo caderneta-dados.json no Drive.</p>
+      <p class="note">Apagar aqui não apaga do servidor: na próxima sincronização os dados voltam.</p>
     </div>`;
 
-  $('#s-url').onclick = () => askText('Endereco do script', CFG.scriptUrl,
-    'termina em /exec', v => {
-      const u = v.trim();
-      if (u && !/^https:\/\/script\.google(usercontent)?\.com\//.test(u))
-        return toast('Esse endereco nao parece ser do Apps Script.');
-      CFG.scriptUrl = u; CFG.lastSeq = 0; CFG.pushedAt = 0; saveCfg(); renderAjustes();
-    });
-  $('#s-pass').onclick = () => askText('Senha de sincronizacao', CFG.pass,
-    'exatamente a mesma do script e do outro celular', v => { CFG.pass = v.trim(); saveCfg(); renderAjustes(); });
+  $('#s-theme').onclick = () => {
+    CFG.theme = { auto: 'light', light: 'dark', dark: 'auto' }[CFG.theme];
+    saveCfg(); applyTheme(); renderAjustes();
+  };
+  $('#s-url').onclick = () => askText('Endereço do script', CFG.scriptUrl, 'termina em /exec', v => {
+    const u = v.trim();
+    if (u && !/^https:\/\/script\.google(usercontent)?\.com\//.test(u))
+      return toast('Esse endereço não parece ser do Apps Script.');
+    CFG.scriptUrl = u; CFG.lastSeq = 0; CFG.pushedAt = 0; saveCfg(); renderAjustes();
+  });
+  $('#s-pass').onclick = () => askText('Senha de sincronização', CFG.pass,
+    'exatamente a mesma do script', v => { CFG.pass = v.trim(); saveCfg(); renderAjustes(); });
   $('#s-device').onclick = () => askText('Nome deste aparelho', CFG.deviceName,
     'ex.: Celular do Filipe', v => { CFG.deviceName = v.trim() || 'Celular'; saveCfg(); renderAjustes(); });
   $('#s-auto').onclick = () => { CFG.autoSync = !CFG.autoSync; saveCfg(); renderAjustes(); };
@@ -540,22 +677,21 @@ function renderAjustes() {
     if (p.length) { CFG.people = p; if (!p.includes(CFG.who)) CFG.who = p[0]; saveCfg(); renderAjustes(); }
   });
   $('#s-who').onclick = () => {
-    const i = CFG.people.indexOf(CFG.who);
-    CFG.who = CFG.people[(i + 1) % CFG.people.length]; saveCfg(); renderAjustes();
+    CFG.who = CFG.people[(CFG.people.indexOf(CFG.who) + 1) % CFG.people.length];
+    saveCfg(); renderAjustes();
   };
   $('#s-cats-out').onclick = () => openCats('out');
   $('#s-cats-in').onclick = () => openCats('in');
   $('#s-export').onclick = doExport;
   $('#s-import').onclick = doImport;
   $('#s-wipe').onclick = () => {
-    if (confirm('Apagar todos os dados deste aparelho? Se a sincronização estiver ligada, eles voltam do Drive.')) {
+    if (confirm('Apagar todos os dados deste aparelho?')) {
       localStorage.removeItem(LS_DB); DB = { recs: {} }; seed(); render(); toast('Dados apagados.');
     }
   };
 }
 
-/* ========================= sheet genérico ========================= */
-let sheetStack = null;
+/* ========================= sheet ========================= */
 function openSheet({ title, right, onRight, html, after, left = 'Cancelar', onLeft }) {
   $('#sh-title').textContent = title;
   $('#sh-left').textContent = left;
@@ -567,51 +703,63 @@ function openSheet({ title, right, onRight, html, after, left = 'Cancelar', onLe
   $('#scrim').classList.add('on');
   $('#sheet').classList.add('on');
   document.body.style.overflow = 'hidden';
+  $('#sh-body').scrollTop = 0;
   after?.();
 }
 function closeSheet() {
   $('#scrim').classList.remove('on');
   $('#sheet').classList.remove('on');
   document.body.style.overflow = '';
-  sheetStack = null;
 }
 $('#scrim').onclick = closeSheet;
 
 function askText(title, value, hint, onSave) {
   openSheet({
     title, right: 'Salvar',
-    html: `<div class="field"><input id="ask" value="${esc(value)}" autocomplete="off"><p class="note">${esc(hint)}</p></div>`,
+    html: `<div class="field"><input id="ask" value="${esc(value)}" autocomplete="off" autocapitalize="off">
+      <p class="note">${esc(hint)}</p></div><div style="height:6px"></div>`,
     onRight: () => { onSave($('#ask').value); closeSheet(); },
     after: () => setTimeout(() => $('#ask').focus(), 120)
   });
 }
+/* escolha entre opções, usada para séries */
+function askChoice(title, msg, opts) {
+  openSheet({
+    title, left: 'Cancelar',
+    html: `<p class="note" style="margin:0 2px 14px;font-size:12.5px">${esc(msg)}</p>
+      ${opts.map((o, i) => `<button class="btn ${i ? 'ghost' : ''}" data-c="${i}">${esc(o.label)}</button>`).join('')}
+      <div style="height:8px"></div>`,
+    after: () => $('#sh-body').querySelectorAll('[data-c]').forEach(b =>
+      b.onclick = () => { closeSheet(); opts[+b.dataset.c].run(); })
+  });
+}
 
 /* ========================= lançar / editar ========================= */
-let draft = null;
+let draft = null, draftRepeat = 1;
 
 function openEntry(existing) {
-  const d = todayISO();
-  draft = existing
-    ? { ...existing }
-    : {
-      id: null, t: 'tx', kind: 'out', cents: 0, date: d,
-      cat: cats('out')[0]?.id || '', acct: accts()[0]?.id || '',
-      to: '', who: CFG.who, note: '', deleted: false
-    };
-  if (state.selDay && !existing) {
-    draft.date = `${state.ym}-${String(state.selDay).padStart(2, '0')}`;
-  } else if (!existing && ymOf(d) !== state.ym) {
-    draft.date = `${state.ym}-01`;
+  draftRepeat = 1;
+  draft = existing ? { ...existing } : {
+    id: null, t: 'tx', kind: 'out', cents: 0, date: todayISO(), status: 'plan',
+    cat: cats('out')[0]?.id || '', acct: banks()[0]?.id || accts()[0]?.id || '',
+    to: '', who: CFG.who, note: '', serie: '', deleted: false
+  };
+  if (!existing) {
+    if (state.selDay) draft.date = dateIn(state.ym, state.selDay);
+    else if (ymOf(todayISO()) !== state.ym) draft.date = dateIn(state.ym, 1);
+    /* no mês corrente o normal é lançar o que já aconteceu */
+    if (ymOf(draft.date) === ymOf(todayISO()) && draft.date <= todayISO()) draft.status = 'done';
   }
   existing ? stepDetails(true) : stepAmount();
 }
+
+const fmtCents = c => (c / 100).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 function stepAmount() {
   const kinds = [['out', 'Despesa', 'o'], ['in', 'Receita', 'i'], ['xfer', 'Transferência', '']];
   openSheet({
     title: draft.id ? 'Alterar valor' : 'Novo lançamento',
-    right: 'Próximo',
-    onRight: goDetails,
+    right: 'Próximo', onRight: () => { if (draft.cents) stepDetails(!!draft.id); },
     html: `
       <div class="seg" id="kseg">${kinds.map(([k, l, c]) =>
       `<button class="${c}" data-k="${k}" aria-pressed="${draft.kind === k}">${l}</button>`).join('')}</div>
@@ -626,8 +774,8 @@ function stepAmount() {
     after: () => {
       $('#kseg').querySelectorAll('button').forEach(b => b.onclick = () => {
         draft.kind = b.dataset.k;
-        if (draft.kind === 'in' && !cats('in').some(c => c.id === draft.cat)) draft.cat = cats('in')[0]?.id || '';
-        if (draft.kind === 'out' && !cats('out').some(c => c.id === draft.cat)) draft.cat = cats('out')[0]?.id || '';
+        const need = draft.kind === 'in' ? 'in' : 'out';
+        if (draft.kind !== 'xfer' && !cats(need).some(c => c.id === draft.cat)) draft.cat = cats(need)[0]?.id || '';
         stepAmount();
       });
       $('#pad').querySelectorAll('[data-n]').forEach(b => b.onclick = () => {
@@ -638,39 +786,43 @@ function stepAmount() {
         $('#next').disabled = !draft.cents;
         if (navigator.vibrate) navigator.vibrate(8);
       });
-      $('#next').onclick = goDetails;
+      $('#next').onclick = () => { if (draft.cents) stepDetails(!!draft.id); };
     }
   });
-  function goDetails() { if (draft.cents) stepDetails(false); }
 }
-
-const fmtCents = c => (c / 100).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 function stepDetails(isEdit) {
   const isX = draft.kind === 'xfer';
   const catList = cats(draft.kind === 'in' ? 'in' : 'out');
+  const done = isDone(draft);
+  const cardWarn = !isX && isCard(draft.acct) && draft.kind === 'out';
+
   openSheet({
-    title: isEdit ? 'Editar lançamento' : 'Detalhes',
+    title: isEdit ? 'Editar' : 'Detalhes',
     left: isEdit ? 'Fechar' : 'Voltar',
     onLeft: isEdit ? closeSheet : stepAmount,
-    right: 'Salvar',
-    onRight: saveDraft,
+    right: 'Salvar', onRight: saveDraft,
     html: `
-      <button id="amt-edit" style="display:block;width:100%;text-align:center;padding:4px 0 16px">
-        <span class="cur num" style="font-size:14px;color:var(--muted)">R$</span>
-        <div class="num ${draft.kind === 'in' ? 'i' : draft.kind === 'out' ? 'o' : ''}"
-          style="font-size:36px;font-weight:600;letter-spacing:-.03em;${draft.kind === 'in' ? 'color:var(--in)' : draft.kind === 'out' ? 'color:var(--out)' : ''}">${fmtCents(draft.cents)}</div>
-        <span style="font-size:12px;color:var(--muted)">toque para mudar o valor</span>
+      <button id="amt-edit" style="display:block;width:100%;text-align:center;padding:2px 0 12px">
+        <span class="num" style="font-size:12px;color:var(--muted)">R$</span>
+        <div class="num" style="font-size:32px;font-weight:600;letter-spacing:-.03em;${draft.kind === 'in' ? 'color:var(--in)' : draft.kind === 'out' ? 'color:var(--out)' : ''}">${fmtCents(draft.cents)}</div>
+        <span style="font-size:11px;color:var(--muted)">toque para mudar o valor</span>
       </button>
+
+      <div class="seg" id="stseg">
+        <button data-s="plan" aria-pressed="${!done}">Previsto</button>
+        <button data-s="done" aria-pressed="${done}">${draft.kind === 'in' ? 'Recebido' : 'Pago'}</button>
+      </div>
 
       ${isX ? '' : `<div class="field"><label>Categoria</label>
         <div class="chips" id="catchips">${catList.map(c =>
       `<button class="chip sm" data-cat="${c.id}" aria-pressed="${draft.cat === c.id}">${esc(c.name)}</button>`).join('')}
         <button class="chip sm" id="newcat">+ nova</button></div></div>`}
 
-      <div class="field"><label>${isX ? 'Sai de' : 'Conta'}</label>
+      <div class="field"><label>${isX ? 'Sai de' : 'Conta ou cartão'}</label>
         <div class="chips" id="acctchips">${accts().map(a =>
-      `<button class="chip sm" data-acct="${a.id}" aria-pressed="${draft.acct === a.id}">${esc(a.name)}</button>`).join('')}</div></div>
+      `<button class="chip sm" data-acct="${a.id}" aria-pressed="${draft.acct === a.id}">${esc(a.name)}</button>`).join('')}</div>
+        ${cardWarn ? '<p class="note">Compra no cartão não mexe no saldo da conta. Ela entra na fatura, e a conta só cai quando você pagar a fatura em Contas.</p>' : ''}</div>
 
       ${isX ? `<div class="field"><label>Entra em</label>
         <div class="chips" id="tochips">${accts().filter(a => a.id !== draft.acct).map(a =>
@@ -685,13 +837,21 @@ function stepDetails(isEdit) {
         <div class="field"><label>Observação</label><input id="f-note" value="${esc(draft.note || '')}" placeholder="opcional"></div>
       </div>
 
-      <button class="btn" id="save">Salvar lançamento</button>
-      ${draft.id ? '<button class="btn danger" id="del">Excluir lançamento</button>' : ''}
+      ${isEdit ? '' : `<div class="field"><label>Repetir todo mês</label>
+        <div class="chips" id="repchips">${[1, 3, 6, 12, HORIZONTE].filter((v, i, a) => a.indexOf(v) === i).map(n =>
+        `<button class="chip sm" data-rep="${n}" aria-pressed="${draftRepeat === n}">${n === 1 ? 'não' : n + '×'}</button>`).join('')}</div>
+        <p class="note">Cria um lançamento previsto por mês, na mesma data. Depois dá para editar só um deles.</p></div>`}
+
+      <button class="btn" id="save">${isEdit ? 'Salvar' : draftRepeat > 1 ? `Criar ${draftRepeat} lançamentos` : 'Salvar lançamento'}</button>
+      ${draft.id ? '<button class="btn danger" id="del">Excluir</button>' : ''}
       <div style="height:8px"></div>`,
     after: () => {
       $('#amt-edit').onclick = stepAmount;
+      $('#stseg').querySelectorAll('[data-s]').forEach(b => b.onclick = () => {
+        draft.status = b.dataset.s; readFields(); stepDetails(isEdit);
+      });
       $('#catchips')?.querySelectorAll('[data-cat]').forEach(b => b.onclick = () => {
-        draft.cat = b.dataset.cat; stepDetails(isEdit);
+        draft.cat = b.dataset.cat; readFields(); stepDetails(isEdit);
       });
       $('#newcat')?.addEventListener('click', () => askText('Nova categoria', '', 'ex.: Farmácia', v => {
         const n = v.trim(); if (!n) return;
@@ -699,40 +859,142 @@ function stepDetails(isEdit) {
         draft.cat = r.id; stepDetails(isEdit);
       }));
       $('#acctchips').querySelectorAll('[data-acct]').forEach(b => b.onclick = () => {
-        draft.acct = b.dataset.acct; if (draft.to === draft.acct) draft.to = ''; stepDetails(isEdit);
+        draft.acct = b.dataset.acct; if (draft.to === draft.acct) draft.to = '';
+        readFields(); stepDetails(isEdit);
       });
       $('#tochips')?.querySelectorAll('[data-to]').forEach(b => b.onclick = () => {
-        draft.to = b.dataset.to; stepDetails(isEdit);
+        draft.to = b.dataset.to; readFields(); stepDetails(isEdit);
       });
       $('#whochips').querySelectorAll('[data-who]').forEach(b => b.onclick = () => {
-        draft.who = b.dataset.who; stepDetails(isEdit);
+        draft.who = b.dataset.who; readFields(); stepDetails(isEdit);
+      });
+      $('#repchips')?.querySelectorAll('[data-rep]').forEach(b => b.onclick = () => {
+        draftRepeat = +b.dataset.rep; readFields(); stepDetails(isEdit);
       });
       $('#save').onclick = saveDraft;
-      $('#del')?.addEventListener('click', () => {
-        if (confirm('Excluir este lançamento?')) { softDelete(draft.id); closeSheet(); render(); toast('Lançamento excluído.'); }
-      });
+      $('#del')?.addEventListener('click', delDraft);
     }
   });
 
+  function readFields() {
+    const d = $('#f-date'); if (d) draft.date = d.value || draft.date;
+    const n = $('#f-note'); if (n) draft.note = n.value.trim();
+  }
+
   function saveDraft() {
-    draft.date = $('#f-date').value || todayISO();
-    draft.note = $('#f-note').value.trim();
+    readFields();
+    if (!draft.cents) return toast('Informe o valor.');
     if (draft.kind === 'xfer' && !draft.to) return toast('Escolha a conta de destino.');
     if (draft.kind !== 'xfer' && !draft.cat) return toast('Escolha uma categoria.');
-    if (!draft.cents) return toast('Informe o valor.');
-    put(draft);
-    closeSheet(); render();
-    toast(draft.id ? 'Lançamento salvo.' : 'Lançado.');
+
+    if (!draft.id && draftRepeat > 1) {
+      const serie = uid();
+      const dia = dayOf(draft.date), base = ymOf(draft.date);
+      const lote = [];
+      for (let k = 0; k < draftRepeat; k++) {
+        lote.push({
+          ...draft, id: null, serie,
+          date: dateIn(shiftYM(base, k), dia),
+          status: k === 0 ? draft.status : 'plan'
+        });
+      }
+      putMany(lote); closeSheet(); render();
+      return toast(`${draftRepeat} lançamentos criados.`);
+    }
+
+    if (draft.id && draft.serie) {
+      const irmaos = txs().filter(x => x.serie === draft.serie && x.date > draft.date);
+      if (irmaos.length) {
+        return askChoice('Série', `Este lançamento se repete. Há ${irmaos.length} depois dele.`, [
+          { label: 'Alterar só este', run: () => { put(draft); closeSheet(); render(); toast('Salvo.'); } },
+          {
+            label: `Alterar este e os ${irmaos.length} próximos`, run: () => {
+              put(draft);
+              irmaos.forEach(x => {
+                x.cents = draft.cents; x.cat = draft.cat; x.acct = draft.acct;
+                x.who = draft.who; x.note = draft.note; x.kind = draft.kind;
+              });
+              putMany(irmaos); closeSheet(); render(); toast(`${irmaos.length + 1} lançamentos atualizados.`);
+            }
+          }
+        ]);
+      }
+    }
+    put(draft); closeSheet(); render(); toast('Salvo.');
+  }
+
+  function delDraft() {
+    const irmaos = draft.serie ? txs().filter(x => x.serie === draft.serie && x.date > draft.date) : [];
+    if (irmaos.length) {
+      return askChoice('Excluir da série', `Há ${irmaos.length} lançamentos depois deste.`, [
+        { label: 'Excluir só este', run: () => { softDelete(draft.id); closeSheet(); render(); toast('Excluído.'); } },
+        {
+          label: `Excluir este e os ${irmaos.length} próximos`, run: () => {
+            softDelete(draft.id); irmaos.forEach(x => softDelete(x.id));
+            closeSheet(); render(); toast(`${irmaos.length + 1} excluídos.`);
+          }
+        }
+      ]);
+    }
+    if (confirm('Excluir este lançamento?')) { softDelete(draft.id); closeSheet(); render(); toast('Excluído.'); }
+  }
+}
+
+/* ========================= pagar fatura ========================= */
+function openPay(card, ym) {
+  const aberto = faturaAberta(card, ym);
+  const origem = banks();
+  let sel = origem[0]?.id || '';
+  let cents = Math.max(0, aberto);
+  const dv = venceISO(card, ym);
+
+  openSheet({
+    title: 'Pagar fatura', right: 'Confirmar', onRight: salvar,
+    html: `
+      <p class="note" style="margin:0 2px 12px;font-size:12.5px">Fatura de <b>${esc(card.name)}</b>, competência ${ymShort(ym)}, vencimento ${dayOf(dv)}/${dv.slice(5, 7)}.</p>
+      <div class="field"><label>Valor pago</label>
+        <input id="p-val" type="text" inputmode="decimal" value="${(cents / 100).toFixed(2).replace('.', ',')}">
+        <p class="note">Em aberto: ${money(aberto)}. Dá para pagar parcial.</p></div>
+      <div class="field"><label>Sai de qual conta</label>
+        <div class="chips" id="p-acct">${origem.map(a =>
+      `<button class="chip sm" data-a="${a.id}" aria-pressed="${sel === a.id}">${esc(a.name)}</button>`).join('')}</div></div>
+      <div class="field"><label>Data do pagamento</label><input type="date" id="p-date" value="${dv}"></div>
+      <button class="btn" id="p-save">Confirmar pagamento</button>
+      <div style="height:8px"></div>`,
+    after: () => {
+      $('#p-acct').querySelectorAll('[data-a]').forEach(b => b.onclick = () => {
+        sel = b.dataset.a;
+        $('#p-acct').querySelectorAll('[data-a]').forEach(x => x.setAttribute('aria-pressed', x.dataset.a === sel));
+      });
+      $('#p-save').onclick = salvar;
+    }
+  });
+
+  function salvar() {
+    const v = parseFloat(String($('#p-val').value || '').replace(/\./g, '').replace(',', '.'));
+    const c = isNaN(v) ? 0 : Math.round(v * 100);
+    if (!c) return toast('Informe o valor pago.');
+    if (!sel) return toast('Escolha a conta de origem.');
+    put({
+      t: 'tx', kind: 'pay', cents: c, date: $('#p-date').value || dv, status: 'done',
+      acct: sel, to: card.id, faturaYM: ym, cat: '', who: CFG.who,
+      note: `Fatura ${card.name} ${ymShort(ym)}`, deleted: false
+    });
+    closeSheet(); render(); toast('Fatura paga.');
   }
 }
 
 /* ========================= contas ========================= */
 function openAcct(a) {
   const isNew = !a;
-  const d = a ? { ...a } : { t: 'acct', name: '', kind: 'conta', openCents: 0, closeDay: 28, dueDay: 5, limitCents: 0, ord: accts().length, deleted: false };
+  const d = a ? { ...a } : {
+    t: 'acct', name: '', kind: 'conta', openCents: 0, closeDay: 28, dueDay: 5,
+    limitCents: 0, ord: accts().length, deleted: false
+  };
+  const toCents = s => { const n = parseFloat(String(s || '').replace(/\./g, '').replace(',', '.')); return isNaN(n) ? 0 : Math.round(n * 100); };
+
   openSheet({
-    title: isNew ? 'Nova conta' : 'Editar conta',
-    right: 'Salvar', onRight: save,
+    title: isNew ? 'Nova conta' : 'Editar conta', right: 'Salvar', onRight: save,
     html: `
       <div class="seg" id="aseg">
         <button data-k="conta" aria-pressed="${d.kind === 'conta'}">Conta</button>
@@ -741,14 +1003,14 @@ function openAcct(a) {
       <div class="field"><label>Nome</label><input id="a-name" value="${esc(d.name)}" placeholder="ex.: Nubank"></div>
       <div id="a-extra"></div>
       <button class="btn" id="a-save">Salvar</button>
-      ${isNew ? '' : '<button class="btn danger" id="a-del">Remover conta</button>'}
+      ${isNew ? '' : '<button class="btn danger" id="a-del">Remover</button>'}
       <div style="height:8px"></div>`,
     after: () => {
-      paintExtra();
+      paint();
       $('#aseg').querySelectorAll('button').forEach(b => b.onclick = () => {
         d.kind = b.dataset.k;
         $('#aseg').querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', x.dataset.k === d.kind));
-        paintExtra();
+        paint();
       });
       $('#a-save').onclick = save;
       $('#a-del')?.addEventListener('click', () => {
@@ -759,24 +1021,24 @@ function openAcct(a) {
     }
   });
 
-  function paintExtra() {
+  function paint() {
     $('#a-extra').innerHTML = d.kind === 'cartao'
       ? `<div class="grid2">
           <div class="field"><label>Fecha dia</label><input id="a-close" type="number" min="1" max="31" value="${d.closeDay || 28}"></div>
           <div class="field"><label>Vence dia</label><input id="a-due" type="number" min="1" max="31" value="${d.dueDay || 5}"></div>
         </div>
-        <div class="field"><label>Limite (R$)</label><input id="a-limit" type="text" inputmode="decimal" value="${d.limitCents ? (d.limitCents / 100).toFixed(2).replace('.', ',') : ''}" placeholder="opcional"></div>`
+        <div class="field"><label>Limite (R$)</label>
+          <input id="a-limit" type="text" inputmode="decimal" value="${d.limitCents ? (d.limitCents / 100).toFixed(2).replace('.', ',') : ''}" placeholder="opcional"></div>`
       : `<div class="field"><label>Saldo inicial (R$)</label>
           <input id="a-open" type="text" inputmode="decimal" value="${d.openCents ? (d.openCents / 100).toFixed(2).replace('.', ',') : ''}" placeholder="0,00">
-          <p class="note">O saldo mostrado é este valor mais entradas e menos saídas.</p></div>`;
+          <p class="note">O saldo é este valor mais o que já entrou e menos o que já saiu.</p></div>`;
   }
-  function toCents(s) { const n = parseFloat(String(s || '').replace(/\./g, '').replace(',', '.')); return isNaN(n) ? 0 : Math.round(n * 100); }
   function save() {
     d.name = $('#a-name').value.trim();
     if (!d.name) return toast('Dê um nome para a conta.');
     if (d.kind === 'cartao') {
-      d.closeDay = Math.min(31, Math.max(1, +$('#a-close').value || 28));
-      d.dueDay = Math.min(31, Math.max(1, +$('#a-due').value || 5));
+      d.closeDay = clamp(+$('#a-close').value || 28, 1, 31);
+      d.dueDay = clamp(+$('#a-due').value || 5, 1, 31);
       d.limitCents = toCents($('#a-limit').value);
     } else d.openCents = toCents($('#a-open').value);
     put(d); closeSheet(); render(); toast('Conta salva.');
@@ -797,28 +1059,22 @@ function openCats(kind) {
     html: `<div class="rows">${list.map(c => `
       <button class="set-row" data-cat="${c.id}">
         <div><div class="k">${esc(c.name)}</div>
-          <div class="d">${kind === 'out' ? (c.budgetCents ? 'limite de ' + money(c.budgetCents) + ' por mês' : 'sem limite') : 'entrada'}</div></div>
-        <span class="v">editar</span>
-      </button>`).join('')}</div>
-      ${kind === 'out' ? '<p class="note">O limite mensal aparece como barra na tela do mês. Deixe em branco para não acompanhar.</p>' : ''}
+          <div class="d">${kind === 'out' ? (c.budgetCents ? 'limite de ' + money(c.budgetCents) : 'sem limite') : 'entrada'}</div></div>
+        <span class="v">editar</span></button>`).join('')}</div>
       <div style="height:12px"></div>`,
-    after: () => {
-      $('#sh-body').querySelectorAll('[data-cat]').forEach(b => b.onclick = () => editCat(byId(b.dataset.cat), kind));
-    }
+    after: () => $('#sh-body').querySelectorAll('[data-cat]').forEach(b =>
+      b.onclick = () => editCat(byId(b.dataset.cat), kind))
   });
 }
-
 function editCat(c, kind) {
   openSheet({
     title: 'Categoria', left: 'Voltar', onLeft: () => openCats(kind),
     right: 'Salvar', onRight: save,
-    html: `
-      <div class="field"><label>Nome</label><input id="c-name" value="${esc(c.name)}"></div>
+    html: `<div class="field"><label>Nome</label><input id="c-name" value="${esc(c.name)}"></div>
       ${kind === 'out' ? `<div class="field"><label>Limite mensal (R$)</label>
         <input id="c-bud" type="text" inputmode="decimal" value="${c.budgetCents ? (c.budgetCents / 100).toFixed(2).replace('.', ',') : ''}" placeholder="sem limite"></div>` : ''}
       <button class="btn" id="c-save">Salvar</button>
-      <button class="btn danger" id="c-del">Remover categoria</button>
-      <div style="height:8px"></div>`,
+      <button class="btn danger" id="c-del">Remover</button><div style="height:8px"></div>`,
     after: () => {
       $('#c-save').onclick = save;
       $('#c-del').onclick = () => {
@@ -841,7 +1097,7 @@ function editCat(c, kind) {
 
 /* ========================= backup ========================= */
 function doExport() {
-  const blob = new Blob([JSON.stringify({ app: 'caderneta', v: 1, at: now(), recs: Object.values(DB.recs) }, null, 1)],
+  const blob = new Blob([JSON.stringify({ app: 'caderneta', v: 2, at: now(), recs: Object.values(DB.recs) }, null, 1)],
     { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
@@ -867,11 +1123,12 @@ function doImport() {
 
 /* ========================= boot ========================= */
 loadLocal();
+applyTheme();
 seed();
 
-document.querySelectorAll('nav.tabs button[data-tab]').forEach(b =>
-  b.onclick = () => go(b.dataset.tab));
+document.querySelectorAll('nav.tabs button[data-tab]').forEach(b => b.onclick = () => go(b.dataset.tab));
 $('#fab').onclick = () => openEntry(null);
+$('#gear').onclick = () => go('ajustes');
 $('#mprev').onclick = () => { state.ym = shiftYM(state.ym, -1); state.selDay = 0; render(); };
 $('#mnext').onclick = () => { state.ym = shiftYM(state.ym, 1); state.selDay = 0; render(); };
 addEventListener('scroll', () => $('header.top').classList.toggle('stuck', scrollY > 6), { passive: true });
@@ -879,9 +1136,7 @@ addEventListener('keydown', e => { if (e.key === 'Escape') closeSheet(); });
 
 render();
 
-if ('serviceWorker' in navigator) {
-  addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => { }));
-}
+if ('serviceWorker' in navigator) addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => { }));
 if (CFG.scriptUrl) {
   setTimeout(() => sync(), 1200);
   addEventListener('visibilitychange', () => { if (!document.hidden) sync(); });

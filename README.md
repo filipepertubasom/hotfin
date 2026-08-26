@@ -1,117 +1,107 @@
-# Caderneta — controle financeiro do casal
+# Caderneta v2 — planejamento e controle financeiro do casal
 
-App web instalável no celular. Os dados ficam **no próprio aparelho** (`localStorage`).
-O Google Drive é usado só como caixa de correio entre os dois celulares.
+App web instalável no celular. Os dados moram no próprio aparelho (`localStorage`).
+Um Google Apps Script publicado como aplicativo da web faz o correio entre os celulares.
 
-## Como a sincronização funciona
+## O modelo
 
-Cada aparelho grava **um arquivo só dele** numa pasta do Drive:
+Todo lançamento nasce **previsto** ou **realizado**. Você cadastra o planejamento
+inteiro adiantado e depois só vai marcando o que aconteceu, tocando no círculo à
+esquerda no extrato.
+
+A regra que sustenta tudo: **saldo de conta conta só o realizado.** O previsto vive
+na projeção. Sem isso, o saldo mostraria dinheiro que ainda não saiu.
+
+### Cartão de crédito
+
+Uma compra no cartão **não** mexe no saldo da conta. Ela entra na fatura da
+competência certa, calculada pelo dia de fechamento: compra até o fechamento cai na
+fatura daquele mês, depois disso cai na do mês seguinte.
+
+Quem mexe na conta é o **pagamento da fatura**, em Contas → botão Pagar. Aí o valor
+sai da conta que você escolher, uma vez só. Dá para pagar parcial: o resto continua
+em aberto.
+
+Na projeção, faturas futuras aparecem sozinhas como saída no mês do vencimento. Você
+não cadastra nada — se lançar uma compra hoje, o saldo esperado dos próximos meses já
+reflete.
+
+### Recorrência
+
+Ao criar um lançamento você escolhe repetir 3, 6 ou 12 vezes. O app cria lançamentos
+de verdade, um por mês, amarrados por um id de série. Não é uma regra abstrata: são
+registros independentes, então dá para editar só novembro quando a conta de luz vier
+mais cara. Ao editar ou excluir um da série, ele pergunta se é só aquele ou também os
+seguintes.
+
+### Projeção
+
+Parte do saldo real de hoje e aplica, mês a mês pelos próximos 12: entradas previstas,
+saídas previstas e faturas a vencer. Mostra o saldo esperado no fim de cada mês e
+destaca o pior mês do período. Tocar num mês abre o extrato dele.
+
+## Como os dados circulam
 
 ```
-Caderneta/
-  caderneta-a3f81c92.json   ← celular do Filipe
-  caderneta-7d20be14.json   ← celular da Mariana
+celular  --POST-->  Apps Script  -->  caderneta-dados-v2.json (Drive de quem publicou)
+         <--------  o que os outros mudaram
 ```
 
-Ninguém escreve no arquivo do outro, então **não existe conflito de escrita**.
-Ao sincronizar, o app baixa os arquivos dos outros aparelhos e junta os registros:
-cada registro tem um `id` e um `updatedAt`, e vence sempre o mais recente.
-Exclusão é marcada (`deleted: true`), nunca some do arquivo — é o que faz um apagar
-no celular de um refletir no outro.
+Cada aparelho manda só o que mudou desde o último envio e recebe de volta o que os
+outros mudaram. O merge acontece no servidor: por `id`, vence o maior `updatedAt`.
+O transporte usa um contador `_seq` crescente, então não depende dos relógios dos
+aparelhos estarem sincronizados.
 
-Se o Drive nunca for configurado, o app funciona normalmente, só que isolado naquele aparelho.
+Os celulares nunca tocam no arquivo do Drive. Só o script abre. É por isso que a
+segunda pessoa não precisa de permissão nenhuma no Drive — basta a URL e a senha.
 
-## Passo 1 — Publicar
+## Configurar
 
-O login do Google exige HTTPS, então o app precisa de um endereço. GitHub Pages resolve e é grátis.
+**No Apps Script** (`script.google.com`), um projeto com o `Code.gs` deste repositório:
 
-1. Crie um repositório (pode ser público) e suba estes arquivos na raiz:
-   `index.html`, `app.js`, `sw.js`, `manifest.webmanifest`, `icon-*.png`
-2. Settings → Pages → Source: `Deploy from a branch`, branch `main`, pasta `/ (root)`
-3. Anote o endereço: `https://SEU-USUARIO.github.io/SEU-REPO/`
+1. Trocar a constante `PASS` por uma senha sua
+2. Rodar a função `autorizar` uma vez e conceder o acesso ao Drive
+3. Implantar → Novo → **App da Web**, com **Executar como: eu** e
+   **Quem pode acessar: qualquer pessoa**
+4. Copiar a URL que termina em `/exec`
 
-Para testar antes, `python3 -m http.server 8000` na pasta e abrir `http://localhost:8000`
-também funciona — o Google aceita `localhost` como origem.
+**Em cada celular**, abrir o app e ir em Ajustes:
 
-## Passo 2 — Criar as credenciais do Google
+- **Endereço do script** → a URL `/exec`
+- **Senha** → a mesma do `PASS`
+- **Padrão neste aparelho** → o nome de quem usa aquele celular
 
-1. [console.cloud.google.com](https://console.cloud.google.com) → criar um projeto (ex.: `caderneta`)
-2. **APIs e serviços → Biblioteca** → procurar **Google Drive API** → **Ativar**
-3. **Tela de permissão OAuth**
-   - Tipo: **Externo**
-   - Preencher nome do app e e-mail de contato
-   - Escopos: adicionar `https://www.googleapis.com/auth/drive`
-   - **Usuários de teste**: adicionar o seu Gmail **e o da Mariana**
-   - Deixar em **Testing**. Não precisa de verificação do Google enquanto for teste
-     (limite de 100 usuários), e é exatamente o caso aqui.
-4. **Credenciais → Criar credenciais → ID do cliente OAuth**
-   - Tipo: **Aplicativo da Web**
-   - **Origens JavaScript autorizadas**: `https://SEU-USUARIO.github.io`
-     (e `http://localhost:8000` se for testar local)
-   - Copiar o **ID do cliente** (termina em `.apps.googleusercontent.com`)
+Depois é automático: 15 segundos após qualquer alteração, e sempre que o app volta ao
+primeiro plano.
 
-> Por que o escopo `drive` inteiro e não `drive.file`? Porque `drive.file` só enxerga
-> arquivos que o próprio app criou **para aquele usuário** — o celular da Mariana não
-> conseguiria abrir a pasta compartilhada por você. Com o app em Testing e só vocês dois
-> como usuários, o escopo amplo é o caminho que realmente funciona.
-
-## Passo 3 — Ligar os dois celulares
-
-**No seu celular:**
-1. Abrir o endereço no Chrome/Safari → menu → **Adicionar à tela de início**
-2. Abrir o app → **Ajustes → ID do cliente Google** → colar o ID
-3. **Reconectar conta Google** → autorizar (vai aparecer aviso de "app não verificado";
-   é o seu próprio app, siga em **Avançado → Acessar**)
-4. **Sincronizar agora** — isso cria a pasta `Caderneta` no seu Drive
-5. No Drive, abrir a pasta → **Compartilhar** com o e-mail da Mariana como **Editora**
-6. Copiar o **ID da pasta** da URL (o trecho depois de `/folders/`)
-
-**No celular da Mariana:**
-1. Mesmo endereço, adicionar à tela de início
-2. **Ajustes → ID do cliente Google** → o mesmo ID
-3. **Ajustes → Pasta no Drive → ID da pasta** → colar o ID que você copiou
-4. **Ajustes → Padrão neste aparelho** → deixar em `Mariana`
-5. **Sincronizar agora**
-
-Pronto. A partir daí é automático: 15 segundos depois de qualquer alteração, e sempre
-que o app volta ao primeiro plano.
-
-## O que dá pra fazer
-
-- **Mês** — resultado do mês e a fita de dias: cada coluna é um dia, verde pra cima é
-  entrada, vermelho pra baixo é saída. Tocar num dia filtra o extrato.
-- **Lançar** (botão +) — teclado numérico grande, depois categoria, conta, quem e data.
-  Dois toques e meio para registrar um gasto.
-- **Extrato** — busca, filtro por pessoa, agrupado por dia com saldo diário.
-- **Contas** — saldo das contas e fatura aberta dos cartões, com dia de fechamento e
-  vencimento (compra depois do fechamento cai na fatura do mês seguinte).
-- **Limites por categoria** — em Ajustes; viram barras na tela do mês.
-- **Backup** — exportar/importar JSON, independente do Drive.
+> Ao mudar `PASS` ou `FILE_NAME` no script, é preciso **Implantar → Gerenciar
+> implantações → editar → Nova versão**. Salvar o código não basta; a URL continua
+> servindo a versão implantada.
 
 ## Coisas que vale saber
 
-- O token do Google vale ~1 hora e se renova sozinho enquanto a sessão do Google estiver
-  ativa no navegador. Se aparecer "Sessão do Google expirou", é só tocar em **Reconectar**.
-- No iOS, PWA instalada usa um armazenamento separado do Safari. Se instalar depois de já
-  ter usado no navegador, os dados não vão junto — sincronize antes, ou use exportar/importar.
-- O iOS pode limpar dados de sites não usados por semanas. Com a sincronização ligada isso
-  não é problema (os dados voltam do Drive), mas não deixe de configurá-la.
-- `Apagar tudo deste aparelho` não apaga do Drive. Para zerar de verdade, apague também os
-  arquivos `caderneta-*.json` da pasta.
-- Os valores são guardados em centavos (inteiros), então não há erro de arredondamento.
+- **Versão do armazenamento.** A v2 usa a chave `caderneta.db.v2` no celular e o
+  arquivo `caderneta-dados-v2.json` no Drive. Dados da v1 ficam intactos e ignorados.
+- **Tema** em Ajustes: automático (segue o celular), claro ou escuro.
+- **Cache.** O service worker guarda a versão anterior. Depois de publicar mudanças,
+  feche e reabra o app; pode levar um ciclo para atualizar.
+- **Backup.** O botão *Baixar cópia em JSON* não depende do Drive nem do script. Vale
+  rodar de vez em quando — se os dois celulares e o arquivo do Drive sumirem juntos,
+  não há de onde recuperar.
+- Valores são guardados em centavos inteiros, então não há erro de arredondamento.
 
-## Onde mexer no código
+## Onde mexer
 
-Tudo em `app.js`, dividido em blocos comentados:
-
-| Bloco | O que tem |
+| Bloco em `app.js` | O que tem |
 |---|---|
-| `util` | formatação de moeda pt-BR e datas |
+| `util` | moeda pt-BR, datas, competências |
 | `estado` | `localStorage`, `put()`, `softDelete()` |
-| `merge` | a regra de junção por `updatedAt` |
-| `Google Drive` | OAuth e as chamadas REST |
-| `cálculos` | saldos, faturas, totais |
+| `merge` | junção por `updatedAt` |
+| `sincronização` | a chamada ao Apps Script |
+| `cálculos` | saldos, faturas, `projetar()` |
 | `view: *` | cada aba |
-| `lançar / editar` | o fluxo de dois passos |
+| `lançar / editar` | fluxo de dois passos, status e séries |
+| `pagar fatura` | `openPay()` |
 
-As cores e fontes estão nas variáveis CSS no topo do `index.html`.
+Cores e tipografia ficam nas variáveis CSS no topo do `index.html`, com `:root` para o
+tema claro e `html[data-theme="dark"]` para o escuro.
