@@ -64,7 +64,7 @@ const LS_CFG = 'caderneta.cfg.v1';
 let DB = { recs: {} };
 let CFG = {
   deviceId: '', deviceName: '', who: 'Filipe', people: ['Filipe', 'Mariana'],
-  clientId: '', folderId: '', folderName: 'Caderneta', lastSync: 0, autoSync: true
+  scriptUrl: '', pass: '', lastSeq: 0, pushedAt: 0, lastSync: 0, autoSync: true
 };
 
 function loadLocal() {
@@ -128,133 +128,52 @@ function mergeRecs(incoming) {
   return changed;
 }
 
-/* ========================= Google Drive ========================= */
-const SCOPE = 'https://www.googleapis.com/auth/drive';
-let tokenClient = null, accessToken = null, tokenExp = 0;
+/* ================= sincronizacao (via Google Apps Script) ================= */
+/* O script publicado guarda um JSON no Drive de quem o publicou e faz o merge.
+   O celular manda so o que mudou e recebe de volta o que os outros mudaram. */
+
 let syncing = false, syncTimer = null;
-
-const driveReady = () => !!(CFG.clientId && window.google?.accounts?.oauth2);
-
-function initToken() {
-  if (!driveReady() || tokenClient) return;
-  tokenClient = google.accounts.oauth2.initTokenClient({
-    client_id: CFG.clientId,
-    scope: SCOPE,
-    callback: () => { }
-  });
-}
-
-function getToken({ interactive }) {
-  return new Promise((resolve, reject) => {
-    if (accessToken && now() < tokenExp - 60000) return resolve(accessToken);
-    initToken();
-    if (!tokenClient) return reject(new Error('Configure o ID do cliente do Google em Ajustes.'));
-    tokenClient.callback = resp => {
-      if (resp.error) return reject(new Error(resp.error_description || resp.error));
-      accessToken = resp.access_token;
-      tokenExp = now() + (resp.expires_in || 3600) * 1000;
-      resolve(accessToken);
-    };
-    try {
-      tokenClient.requestAccessToken({ prompt: interactive ? 'consent' : '' });
-    } catch (e) { reject(e); }
-  });
-}
-
-async function api(url, opts = {}) {
-  const t = await getToken({ interactive: false });
-  const r = await fetch(url, {
-    ...opts,
-    headers: { Authorization: 'Bearer ' + t, ...(opts.headers || {}) }
-  });
-  if (r.status === 401) { accessToken = null; throw new Error('Sessão do Google expirou. Toque em Conectar.'); }
-  if (!r.ok) throw new Error('Drive ' + r.status + ': ' + (await r.text()).slice(0, 140));
-  return r;
-}
-
-async function findFolder() {
-  if (CFG.folderId) return CFG.folderId;
-  const q = encodeURIComponent(
-    `name='${CFG.folderName.replace(/'/g, "\\'")}' and mimeType='application/vnd.google-apps.folder' and trashed=false`);
-  const r = await api(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)&pageSize=10`);
-  const j = await r.json();
-  if (j.files?.length) { CFG.folderId = j.files[0].id; saveCfg(); return CFG.folderId; }
-  const c = await api('https://www.googleapis.com/drive/v3/files?fields=id', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name: CFG.folderName, mimeType: 'application/vnd.google-apps.folder' })
-  });
-  CFG.folderId = (await c.json()).id; saveCfg();
-  return CFG.folderId;
-}
-
-async function listFiles(folderId) {
-  const q = encodeURIComponent(`'${folderId}' in parents and trashed=false and mimeType='application/json'`);
-  const r = await api(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name,modifiedTime)&pageSize=100`);
-  return (await r.json()).files || [];
-}
-
-function multipart(meta, body) {
-  const b = '-----caderneta' + Math.random().toString(36).slice(2);
-  const payload =
-    `--${b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(meta)}\r\n` +
-    `--${b}\r\nContent-Type: application/json\r\n\r\n${body}\r\n--${b}--`;
-  return { boundary: b, payload };
-}
-
-async function pushMine(folderId, files) {
-  const name = `caderneta-${CFG.deviceId}.json`;
-  const body = JSON.stringify({
-    device: CFG.deviceId, deviceName: CFG.deviceName, at: now(),
-    recs: Object.values(DB.recs)
-  });
-  const existing = files.find(f => f.name === name);
-  if (existing) {
-    await api(`https://www.googleapis.com/upload/drive/v3/files/${existing.id}?uploadType=media`, {
-      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body
-    });
-  } else {
-    const { boundary, payload } = multipart({ name, parents: [folderId], mimeType: 'application/json' }, body);
-    await api('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart', {
-      method: 'POST',
-      headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
-      body: payload
-    });
-  }
-}
 
 async function sync({ interactive = false } = {}) {
   if (syncing) return;
-  if (!CFG.clientId) { if (interactive) toast('Falta o ID do cliente do Google.'); return; }
+  if (!CFG.scriptUrl) { if (interactive) toast('Falta o endereco do script em Ajustes.'); return; }
   syncing = true; paintSyncState();
   try {
-    if (interactive) { accessToken = null; await getToken({ interactive: true }); }
-    else await getToken({ interactive: false });
+    const pend = Object.values(DB.recs).filter(r => (r.updatedAt || 0) > (CFG.pushedAt || 0));
+    const maxSent = pend.reduce((m, r) => Math.max(m, r.updatedAt || 0), CFG.pushedAt || 0);
 
-    const folderId = await findFolder();
-    const files = await listFiles(folderId);
-    let pulled = 0;
-    for (const f of files) {
-      if (f.name === `caderneta-${CFG.deviceId}.json`) continue;
-      if (!f.name.startsWith('caderneta-')) continue;
-      const r = await api(`https://www.googleapis.com/drive/v3/files/${f.id}?alt=media`);
-      const j = await r.json();
-      if (Array.isArray(j.recs)) pulled += mergeRecs(j.recs);
-    }
-    await pushMine(folderId, files);
-    CFG.lastSync = now(); saveCfg();
-    if (pulled) { render(); toast(`Sincronizado — ${pulled} atualizaç${pulled > 1 ? 'ões' : 'ão'} recebida${pulled > 1 ? 's' : ''}.`); }
-    else if (interactive) toast('Sincronizado.');
+    const res = await fetch(CFG.scriptUrl, {
+      method: 'POST',
+      /* text/plain evita o preflight de CORS, que o Apps Script nao responde */
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ pass: CFG.pass, since: CFG.lastSeq || 0, recs: pend })
+    });
+    if (!res.ok) throw new Error('o servidor respondeu ' + res.status);
+    const j = await res.json();
+    if (!j.ok) throw new Error(j.error === 'senha invalida'
+      ? 'Senha de sincronizacao errada.' : (j.error || 'erro no servidor'));
+
+    const recv = Array.isArray(j.recs) ? j.recs : [];
+    const n = mergeRecs(recv);
+    const maxRecv = recv.reduce((m, r) => Math.max(m, r.updatedAt || 0), 0);
+
+    CFG.lastSeq = j.seq || CFG.lastSeq;
+    CFG.pushedAt = Math.max(maxSent, Math.min(maxRecv, now()));
+    CFG.lastSync = now();
+    saveCfg();
+
+    if (n) { render(); toast(`Sincronizado \u2014 ${n} atualiza\u00e7${n > 1 ? '\u00f5es' : '\u00e3o'} recebida${n > 1 ? 's' : ''}.`); }
+    else if (interactive) toast('Sincronizado. Tudo em dia.');
   } catch (e) {
     console.error(e);
-    if (interactive || String(e.message).includes('expirou')) toast(e.message);
+    if (interactive) toast(String(e.message || e).slice(0, 90));
   } finally {
     syncing = false; paintSyncState();
   }
 }
 
 function scheduleSync() {
-  if (!CFG.autoSync || !CFG.clientId) return;
+  if (!CFG.autoSync || !CFG.scriptUrl) return;
   clearTimeout(syncTimer);
   syncTimer = setTimeout(() => sync(), 15000);
 }
@@ -521,7 +440,7 @@ function renderContas() {
 
 /* ========================= view: ajustes ========================= */
 function renderAjustes() {
-  const ok = !!CFG.clientId;
+  const ok = !!(CFG.scriptUrl && CFG.pass);
   const last = CFG.lastSync
     ? new Date(CFG.lastSync).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
     : 'nunca';
@@ -529,23 +448,23 @@ function renderAjustes() {
 
   $('#v-ajustes').innerHTML = `
     <div class="sect" style="margin-top:8px">
-      <div class="sect-h"><h2>Sincronizar com o Drive</h2></div>
+      <div class="sect-h"><h2>Sincronizar</h2></div>
       <div class="rows">
         <div class="set-row">
-          <div><div class="k"><span class="dot ${syncing ? '' : ok ? 'ok' : 'err'}"></span>${syncing ? 'Sincronizando' : ok ? 'Configurado' : 'Não configurado'}</div>
+          <div><div class="k"><span class="dot ${syncing ? '' : ok ? 'ok' : 'err'}"></span>${syncing ? 'Sincronizando' : ok ? 'Ligado' : 'Não configurado'}</div>
             <div class="d">Última troca: ${last}</div></div>
           ${syncing ? '<span class="spin"></span>' : ''}
         </div>
-        <button class="set-row" id="s-client">
-          <div><div class="k">ID do cliente Google</div><div class="d">OAuth do seu projeto</div></div>
-          <span class="v">${CFG.clientId ? CFG.clientId.slice(0, 12) + '…' : 'definir'}</span>
+        <button class="set-row" id="s-url">
+          <div><div class="k">Endereço do script</div><div class="d">a URL que o Apps Script gerou</div></div>
+          <span class="v">${CFG.scriptUrl ? '…' + CFG.scriptUrl.slice(-14) : 'definir'}</span>
         </button>
-        <button class="set-row" id="s-folder">
-          <div><div class="k">Pasta no Drive</div><div class="d">${CFG.folderId ? 'ID salvo' : 'será criada na 1ª sincronização'}</div></div>
-          <span class="v">${esc(CFG.folderName)}</span>
+        <button class="set-row" id="s-pass">
+          <div><div class="k">Senha de sincronização</div><div class="d">a mesma nos dois celulares</div></div>
+          <span class="v">${CFG.pass ? '••••••••' : 'definir'}</span>
         </button>
         <button class="set-row" id="s-device">
-          <div><div class="k">Nome deste aparelho</div><div class="d">aparece no nome do arquivo</div></div>
+          <div><div class="k">Nome deste aparelho</div><div class="d">só para você se localizar</div></div>
           <span class="v">${esc(CFG.deviceName)}</span>
         </button>
         <button class="set-row" id="s-auto">
@@ -555,9 +474,9 @@ function renderAjustes() {
       </div>
       <div style="margin-top:10px">
         <button class="btn" id="s-sync">${syncing ? 'Sincronizando…' : 'Sincronizar agora'}</button>
-        <button class="btn ghost" id="s-connect">Reconectar conta Google</button>
+        <button class="btn ghost" id="s-reset">Baixar tudo de novo</button>
       </div>
-      <p class="note">Os dados ficam no aparelho. O Drive guarda uma cópia por aparelho, e cada um lê a do outro. Compartilhe a pasta <b>${esc(CFG.folderName)}</b> com a Mariana como editora para os dois verem tudo.</p>
+      <p class="note">Os dados moram neste aparelho. O script guarda uma cópia no Drive de quem o publicou, e é por ela que os dois celulares se encontram.</p>
     </div>
 
     <div class="sect">
@@ -599,17 +518,23 @@ function renderAjustes() {
         <button class="btn ghost" id="s-import">Restaurar de um arquivo</button>
         <button class="btn danger" id="s-wipe">Apagar tudo deste aparelho</button>
       </div>
-      <p class="note">Apagar aqui não apaga do Drive: na próxima sincronização os dados voltam. Para zerar de verdade, apague também os arquivos da pasta no Drive.</p>
+      <p class="note">Apagar aqui não apaga do servidor: na próxima sincronização os dados voltam. Para zerar de verdade, apague também o arquivo caderneta-dados.json no Drive.</p>
     </div>`;
 
-  $('#s-client').onclick = () => askText('ID do cliente Google', CFG.clientId,
-    'termina em .apps.googleusercontent.com', v => { CFG.clientId = v.trim(); tokenClient = null; accessToken = null; saveCfg(); renderAjustes(); });
-  $('#s-folder').onclick = () => openFolder();
+  $('#s-url').onclick = () => askText('Endereco do script', CFG.scriptUrl,
+    'termina em /exec', v => {
+      const u = v.trim();
+      if (u && !/^https:\/\/script\.google(usercontent)?\.com\//.test(u))
+        return toast('Esse endereco nao parece ser do Apps Script.');
+      CFG.scriptUrl = u; CFG.lastSeq = 0; CFG.pushedAt = 0; saveCfg(); renderAjustes();
+    });
+  $('#s-pass').onclick = () => askText('Senha de sincronizacao', CFG.pass,
+    'exatamente a mesma do script e do outro celular', v => { CFG.pass = v.trim(); saveCfg(); renderAjustes(); });
   $('#s-device').onclick = () => askText('Nome deste aparelho', CFG.deviceName,
     'ex.: Celular do Filipe', v => { CFG.deviceName = v.trim() || 'Celular'; saveCfg(); renderAjustes(); });
   $('#s-auto').onclick = () => { CFG.autoSync = !CFG.autoSync; saveCfg(); renderAjustes(); };
-  $('#s-sync').onclick = () => sync({ interactive: false });
-  $('#s-connect').onclick = () => sync({ interactive: true });
+  $('#s-sync').onclick = () => sync({ interactive: true });
+  $('#s-reset').onclick = () => { CFG.lastSeq = 0; CFG.pushedAt = 0; saveCfg(); sync({ interactive: true }); };
   $('#s-people').onclick = () => askText('Pessoas', CFG.people.join(', '), 'separe por vírgula', v => {
     const p = v.split(',').map(s => s.trim()).filter(Boolean);
     if (p.length) { CFG.people = p; if (!p.includes(CFG.who)) CFG.who = p[0]; saveCfg(); renderAjustes(); }
@@ -914,24 +839,6 @@ function editCat(c, kind) {
   }
 }
 
-/* ========================= pasta do Drive ========================= */
-function openFolder() {
-  openSheet({
-    title: 'Pasta no Drive', right: 'Salvar',
-    onRight: () => {
-      CFG.folderName = ($('#fd-name').value.trim() || 'Caderneta');
-      const id = $('#fd-id').value.trim();
-      if (id !== CFG.folderId) CFG.folderId = id;
-      saveCfg(); closeSheet(); renderAjustes();
-    },
-    html: `
-      <div class="field"><label>Nome da pasta</label><input id="fd-name" value="${esc(CFG.folderName)}"></div>
-      <div class="field"><label>ID da pasta</label><input id="fd-id" value="${esc(CFG.folderId)}" placeholder="deixe vazio para procurar pelo nome">
-        <p class="note">O ID está na URL da pasta no Drive, depois de <b>/folders/</b>. Preencha aqui quando a pasta foi compartilhada por outra pessoa — assim os dois aparelhos usam exatamente a mesma pasta.</p></div>
-      <div style="height:8px"></div>`
-  });
-}
-
 /* ========================= backup ========================= */
 function doExport() {
   const blob = new Blob([JSON.stringify({ app: 'caderneta', v: 1, at: now(), recs: Object.values(DB.recs) }, null, 1)],
@@ -975,7 +882,7 @@ render();
 if ('serviceWorker' in navigator) {
   addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => { }));
 }
-if (CFG.clientId) {
-  setTimeout(() => sync(), 1500);
+if (CFG.scriptUrl) {
+  setTimeout(() => sync(), 1200);
   addEventListener('visibilitychange', () => { if (!document.hidden) sync(); });
 }
