@@ -6,6 +6,7 @@
    - a projeção soma o previsto mês a mês
    - gasto no cartão não mexe na conta; quem mexe é o pagamento da fatura */
 
+   
 'use strict';
 
 /* ========================= util ========================= */
