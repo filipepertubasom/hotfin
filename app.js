@@ -189,11 +189,45 @@ function paintSyncState() { if (state.tab === 'ajustes') renderAjustes(); }
 
 /* ========================= cálculos ========================= */
 const isDone = t => t.status !== 'plan';
+const toCentsBR = s => { const n = parseFloat(String(s || '').replace(/\s|R\$/g, '').replace(/\./g, '').replace(',', '.')); return isNaN(n) ? 0 : Math.round(n * 100); };
+const partsSum = t => (t.parts || []).reduce((s, p) => s + (p.cents || 0), 0);
+
+/* mês do orçamento: compra no cartão pertence ao mês em que a fatura vence,
+   igual à planilha; o resto pertence ao mês da data */
+function bm(t) {
+  if ((t.kind === 'out' || t.kind === 'in') && isCard(t.acct)) {
+    const a = byId(t.acct);
+    return venceYM(a, txFat(a, t));
+  }
+  return ymOf(t.date);
+}
+/* competência que vence no mês ym */
+const compFor = (a, ym) => (a.dueDay || 5) > (a.closeDay || 28) ? ym : shiftYM(ym, -1);
 
 function txOfMonth(ym) {
-  return txs().filter(t => ymOf(t.date) === ym)
+  return txs().filter(t => bm(t) === ym)
     .sort((a, b) => b.date.localeCompare(a.date) || b.updatedAt - a.updatedAt);
 }
+
+/* ---------- reserva de outras despesas ---------- */
+/* Um valor reservado por mês. Todo lançamento marcado "abate das outras despesas"
+   consome a reserva, esteja na conta ou no cartão. A projeção desconta só o que
+   ainda resta, para o mesmo gasto não contar duas vezes. */
+const RES_ID = 'reserva-outras';
+const reserva = () => { const r = byId(RES_ID); return r && !r.deleted ? r : null; };
+function reservaInfo(ym) {
+  const r = reserva();
+  if (!r) return null;
+  const m = r.byYM?.[ym];
+  const cents = m ? m.cents : (ym >= (r.startYM || '0000-00') ? (r.defaultCents || 0) : 0);
+  if (!cents && !m) return null;
+  const abatido = m?.abatido || 0;
+  let usado = 0;
+  for (const t of txs()) if (t.res && t.kind === 'out' && bm(t) === ym) usado += t.cents;
+  const gasto = abatido + usado;
+  return { cents, abatido, usado, gasto, restante: Math.max(0, cents - gasto), estouro: Math.max(0, gasto - cents) };
+}
+const reservaRestante = ym => reservaInfo(ym)?.restante || 0;
 /* totais do mês: gasto no cartão conta como despesa do mês (regime de competência
    do seu bolso), mas não mexe em saldo de conta. */
 function totals(list) {
@@ -225,6 +259,8 @@ const saldoContas = () => banks().reduce((s, a) => s + acctBalance(a.id), 0);
 function faturaYM(a, iso) {
   return dayOf(iso) <= (a.closeDay || 28) ? ymOf(iso) : shiftYM(ymOf(iso), 1);
 }
+/* competência de um lançamento no cartão; a importação da planilha fixa a fatura */
+const txFat = (a, t) => t.fatYM || faturaYM(a, t.date);
 /* em que mês a fatura de competência C é paga */
 function venceYM(a, ym) {
   return (a.dueDay || 5) > (a.closeDay || 28) ? ym : shiftYM(ym, 1);
@@ -238,7 +274,7 @@ function faturaTotal(a, ym, onlyDone) {
     if (t.acct !== a.id) continue;
     if (t.kind !== 'out' && t.kind !== 'in') continue;
     if (onlyDone && !isDone(t)) continue;
-    if (faturaYM(a, t.date) !== ym) continue;
+    if (txFat(a, t) !== ym) continue;
     s += t.kind === 'out' ? t.cents : -t.cents;
   }
   return s;
@@ -260,6 +296,7 @@ function projetar(meses = HORIZONTE) {
   for (let k = 0; k < meses; k++) {
     const ym = shiftYM(base, k);
     let ent = 0, sai = 0, fat = 0;
+    const res = reservaRestante(ym);
 
     for (const t of txs()) {
       if (isDone(t)) continue;
@@ -269,15 +306,13 @@ function projetar(meses = HORIZONTE) {
       else if (t.kind === 'xfer' || t.kind === 'pay') { /* não altera o total das contas */ }
     }
     for (const a of cards()) {
-      /* qual competência vence neste mês */
-      const comp = (a.dueDay || 5) > (a.closeDay || 28) ? ym : shiftYM(ym, -1);
-      const aberto = faturaAberta(a, comp);
+      const aberto = faturaAberta(a, compFor(a, ym));
       if (aberto > 0) fat += aberto;
     }
 
     const ini = saldo;
-    saldo = ini + ent - sai - fat;
-    out.push({ ym, ini, ent, sai, fat, fim: saldo });
+    saldo = ini + ent - sai - fat - res;
+    out.push({ ym, ini, ent, sai, fat, res, fim: saldo });
   }
   return out;
 }
@@ -322,14 +357,18 @@ function rowTx(x) {
   const label = x.kind === 'pay'
     ? `Fatura ${acctName(x.to)} · ${ymShort(x.faturaYM || ymOf(x.date))}`
     : x.kind === 'xfer' ? `${acctName(x.acct)} → ${acctName(x.to)}` : catName(x.cat);
-  const sub = [x.note, (x.kind === 'xfer' || x.kind === 'pay') ? '' : acctName(x.acct), x.who]
+  const ajust = x.planCents && x.planCents !== x.cents ? `previsto ${bare(x.planCents)}` : '';
+  const sub = [x.note, (x.kind === 'xfer' || x.kind === 'pay') ? '' : acctName(x.acct), x.who, ajust]
     .filter(Boolean).join(' · ');
+  const pills = (x.serie ? '<span class="pill">série</span>' : '')
+    + (x.useParts && x.parts?.length ? `<span class="pill">${x.parts.length} itens</span>` : '')
+    + (x.res ? '<span class="pill">reserva</span>' : '');
   const pre = x.kind === 'in' ? '+' : (x.kind === 'out' || x.kind === 'pay') ? '−' : '';
   return `<div class="row${done ? '' : ' plan'}">
     <button class="mark ${done ? 'done ' + sign : ''}" data-toggle="${x.id}"
       aria-label="${done ? 'Marcar como previsto' : 'Marcar como feito'}">${x.kind === 'in' ? CHECK : x.kind === 'out' || x.kind === 'pay' ? CHECK : SETA}</button>
     <button class="mid" data-open="${x.id}" style="text-align:left;background:none">
-      <span class="t1" style="display:block">${esc(label)}${x.serie ? '<span class="pill">série</span>' : ''}</span>
+      <span class="t1" style="display:block">${esc(label)}${pills}</span>
       <span class="t2" style="display:block">${esc(sub)}</span>
     </button>
     <button class="amt ${sign}" data-open="${x.id}">${pre}${bare(x.cents)}</button>
@@ -339,11 +378,48 @@ function wireRows(root) {
   root.querySelectorAll('[data-toggle]').forEach(b => b.onclick = e => {
     e.stopPropagation();
     const t = byId(b.dataset.toggle); if (!t) return;
+    if (!isDone(t) && t.kind !== 'pay') return openBaixa(t);
     t.status = isDone(t) ? 'plan' : 'done';
     put(t); render();
     toast(isDone(t) ? 'Marcado como feito.' : 'Voltou para previsto.');
   });
   root.querySelectorAll('[data-open]').forEach(b => b.onclick = () => openEntry(byId(b.dataset.open)));
+}
+
+/* Baixar: confirma o valor que de fato saiu ou entrou. Se for diferente do
+   previsto, o orçado do mês passa a usar o valor real e o previsto fica guardado. */
+function openBaixa(t) {
+  const prev = t.cents;
+  const verbo = t.kind === 'in' ? 'recebido' : 'pago';
+  openSheet({
+    title: 'Baixar', right: 'Confirmar', onRight: salvar,
+    html: `
+      <p class="note" style="margin:0 2px 12px;font-size:12.5px"><b>${esc(t.note || catName(t.cat))}</b> · previsto ${money(t.planCents || prev)}${t.useParts && t.parts?.length ? ` (soma de ${t.parts.length} itens)` : ''}</p>
+      <div class="field"><label>Valor ${verbo}</label>
+        <input id="b-val" type="text" inputmode="decimal" value="${fmtCents(prev)}"></div>
+      <div class="field"><label>Data</label><input type="date" id="b-date" value="${t.date}"></div>
+      <button class="btn" id="b-ok">Confirmar ${verbo}</button>
+      <div style="height:8px"></div>`,
+    after: () => {
+      $('#b-ok').onclick = salvar;
+      setTimeout(() => { const i = $('#b-val'); i.focus(); i.select(); }, 120);
+    }
+  });
+  function salvar() {
+    const c = toCentsBR($('#b-val').value);
+    if (!c) return toast('Informe o valor.');
+    if (c !== prev) {
+      if (!t.planCents) t.planCents = prev;
+      t.cents = c;
+      /* o valor digitado vira a verdade: o detalhe fica guardado, mas não manda mais */
+      if (t.useParts) { t.useParts = false; }
+      t.mainCents = c;
+    }
+    t.date = $('#b-date').value || t.date;
+    t.status = 'done';
+    put(t); closeSheet(); render();
+    toast(c !== prev ? `Baixado com ${money(c)}. Orçado ajustado.` : `Marcado como ${verbo}.`);
+  }
 }
 
 /* ========================= view: mês ========================= */
@@ -392,7 +468,58 @@ function renderMes() {
       : `${pct}% dos gastos do mês`}</div></div>`;
   }).join('') : `<div class="empty"><div class="e1">Mês em branco</div><div class="e2">Toque no + para cadastrar o que já está planejado.</div></div>`;
 
-  const pend = list.filter(x => !isDone(x)).sort((a, b) => a.date.localeCompare(b.date));
+  /* compras no cartão aparecem no bloco Cartões, não na lista de pendentes */
+  const pend = list.filter(x => !isDone(x) && !(isCard(x.acct) && (x.kind === 'out' || x.kind === 'in')))
+    .sort((a, b) => a.date.localeCompare(b.date));
+
+  const res = reservaInfo(state.ym);
+  const orcIn = t.in + t.planIn, orcOut = t.out + t.planOut;
+  const restante = res?.restante || 0;
+  const sobra = orcIn - orcOut - restante;
+
+  const pctBar = (v, tot) => tot ? Math.min(100, Math.round(v / tot * 100)) : 0;
+  const resHTML = res ? `
+    <div class="sect">
+      <div class="sect-h"><h2>Outras despesas</h2><button class="link" id="res-edit">reserva ${bare(res.cents)}</button></div>
+      <div class="rows"><div class="catline">
+        <div class="h"><span class="nm">${res.estouro ? 'Estourou' : 'Ainda reservado'}</span>
+          <span class="vv">${money(res.estouro ? -res.estouro : res.restante)}</span></div>
+        <div class="track"><i style="width:${pctBar(res.gasto, res.cents)}%" class="${res.estouro ? 'over' : ''}"></i></div>
+        <div class="sub">gasto ${money(res.gasto)} de ${money(res.cents)}${res.abatido ? ` · ${money(res.abatido)} abatidos na planilha` : ''}${res.usado ? ` · ${money(res.usado)} em lançamentos` : ''}</div>
+      </div></div>
+      <p class="note">Lançamentos marcados "abate das outras despesas" consomem a reserva, na conta ou no cartão. A projeção desconta só o que ainda resta.</p>
+    </div>` : '';
+
+  const cardHTML = cards().map(a => {
+    const comp = compFor(a, state.ym);
+    const orc = faturaTotal(a, comp, false);
+    const real = faturaTotal(a, comp, true);
+    const pago = faturaPaga(a, comp);
+    if (!orc && !pago) return '';
+    const aberto = orc - pago;
+    const st = pago >= orc && orc > 0 ? 'paga' : pago ? `pago ${bare(pago)}` : `vence ${dayOf(venceISO(a, comp))}/${venceYM(a, comp).slice(5, 7)}`;
+    return `<div class="row">
+      <button class="mid" data-cardym="${a.id}" style="text-align:left;background:none">
+        <span class="t1" style="display:block">${esc(a.name)}</span>
+        <span class="t2" style="display:block">orçado ${bare(orc)} · realizado ${bare(real)} · ${st}</span></button>
+      <span class="amt ${aberto > 0 ? 'o' : ''}">${bare(aberto > 0 ? aberto : orc)}</span>
+      ${aberto > 0 ? `<button class="chip sm" data-pay="${a.id}" style="margin-left:6px">Pagar</button>` : ''}
+    </div>`;
+  }).join('');
+
+  const obra = all('cat').find(c => c.proj);
+  let obraHTML = '';
+  if (obra) {
+    const gasto = obraGasto(obra);
+    const orc = obra.proj.orcCents || 0;
+    obraHTML = `<div class="sect">
+      <div class="sect-h"><h2>${esc(obra.name)}</h2><button class="link" id="obra-open">detalhar</button></div>
+      <div class="rows"><div class="catline">
+        <div class="h"><span class="nm">${gasto > orc ? 'Acima do orçado' : 'Falta gastar'}</span><span class="vv">${money(orc - gasto)}</span></div>
+        <div class="track"><i style="width:${pctBar(gasto, orc)}%" class="${gasto > orc ? 'over' : ''}"></i></div>
+        <div class="sub">gasto ${money(gasto)} de ${money(orc)} orçados · ${pctBar(gasto, orc)}%</div>
+      </div></div></div>`;
+  }
 
   $('#v-mes').innerHTML = `
     <div class="card hero">
@@ -401,7 +528,13 @@ function renderMes() {
       <div class="split">
         <div class="in-b"><div class="k">Entrou</div><div class="v">${bare(t.in)}</div></div>
         <div class="out-b"><div class="k">Saiu</div><div class="v">${bare(t.out)}</div></div>
-        <div class="ac-b"><div class="k">Com previsto</div><div class="v">${bare(t.netAll)}</div></div>
+        <div class="ac-b"><div class="k">Sobra prevista</div><div class="v">${bare(sobra)}</div></div>
+      </div>
+      <div class="orc">
+        <div><span>Receitas</span><span class="num">${bare(t.in)} <em>de ${bare(orcIn)}</em></span></div>
+        <div><span>Despesas</span><span class="num">${bare(t.out)} <em>de ${bare(orcOut)}</em></span></div>
+        ${res ? `<div><span>Reserva outras despesas</span><span class="num">${bare(restante)} <em>restante</em></span></div>` : ''}
+        <div class="tot"><span>Sobra para guardar ou investir</span><span class="num ${sobra < 0 ? 'neg' : 'pos'}">${money(sobra)}</span></div>
       </div>
       <div class="fita-wrap">
         <div class="fita" id="fita">${fita}</div>
@@ -414,8 +547,16 @@ function renderMes() {
     ${pend.length ? `<div class="sect">
       <div class="sect-h"><h2>A acontecer</h2><span class="link">${pend.length}</span></div>
       <div class="rows" id="pend">${pend.slice(0, 8).map(rowTx).join('')}</div>
-      <p class="note">Toque no círculo à esquerda quando pagar ou receber.</p>
+      <p class="note">Toque no círculo à esquerda para baixar. Se o valor for diferente, o orçado se ajusta.</p>
     </div>` : ''}
+
+    ${cardHTML ? `<div class="sect">
+      <div class="sect-h"><h2>Cartões</h2><span class="link">faturas que vencem no mês</span></div>
+      <div class="rows">${cardHTML}</div>
+    </div>` : ''}
+
+    ${resHTML}
+    ${obraHTML}
 
     <div class="sect">
       <div class="sect-h"><h2>Para onde foi</h2><span class="link">${catRows.length} categoria${catRows.length === 1 ? '' : 's'}</span></div>
@@ -430,7 +571,49 @@ function renderMes() {
   });
   if (isCur && f) { const el = f.querySelector('.today'); if (el) f.scrollLeft = Math.max(0, el.offsetLeft - f.clientWidth / 2); }
   $('#clear-day')?.addEventListener('click', () => { state.selDay = 0; renderMes(); });
+  $('#v-mes').querySelectorAll('[data-pay]').forEach(b =>
+    b.onclick = e => { e.stopPropagation(); const a = byId(b.dataset.pay); openPay(a, compFor(a, state.ym)); });
+  $('#v-mes').querySelectorAll('[data-cardym]').forEach(b => b.onclick = () => {
+    state.q = acctName(b.dataset.cardym); state.filtro = 'todos'; go('extrato');
+  });
+  $('#res-edit')?.addEventListener('click', () => editReservaMes(state.ym));
+  $('#obra-open')?.addEventListener('click', () => openObra(obra));
   wireRows($('#v-mes'));
+}
+
+function editReservaMes(ym) {
+  const r = reserva(); if (!r) return;
+  const info = reservaInfo(ym);
+  askText(`Reserva de ${ymLabel(ym)}`, fmtCents(info?.cents || r.defaultCents || 0),
+    `Valor reservado para outras despesas neste mês. Padrão: ${money(r.defaultCents || 0)}.`, v => {
+      const c = toCentsBR(v);
+      r.byYM = { ...(r.byYM || {}), [ym]: { cents: c, abatido: r.byYM?.[ym]?.abatido || 0 } };
+      put(r); render(); toast('Reserva do mês salva.');
+    });
+}
+
+/* O "já pago" da guia obra inclui as parcelas comprometidas e o que veio da planilha.
+   Por isso só somam os lançamentos de Obra criados depois, aqui na Caderneta. */
+const obraNovo = x => !String(x.id).startsWith('imp-');
+const obraGasto = c => (c.proj?.baseCents || 0) +
+  txs().filter(x => x.cat === c.id && x.kind === 'out' && isDone(x) && obraNovo(x)).reduce((s, x) => s + x.cents, 0);
+
+function openObra(c) {
+  const p = c.proj || {};
+  const novos = txs().filter(x => x.cat === c.id && x.kind === 'out' && obraNovo(x)).sort((a, b) => b.date.localeCompare(a.date));
+  openSheet({
+    title: c.name, left: 'Fechar',
+    html: `
+      <div class="sect-h"><h2>Orçamento</h2><span class="link">${money(p.orcCents || 0)}</span></div>
+      <div class="rows">${(p.items || []).map(i => `<div class="catline">
+        <div class="h"><span class="nm">${esc(i.name)}</span><span class="vv">${money(i.pagoCents)} <span style="color:var(--muted)">de ${money(i.orcCents)}</span></span></div>
+        <div class="track"><i style="width:${i.orcCents ? Math.min(100, Math.round(i.pagoCents / i.orcCents * 100)) : 0}%" class="${i.pagoCents > i.orcCents ? 'over' : ''}"></i></div></div>`).join('')}</div>
+      <p class="note">${esc(p.note || '')}: ${money(p.baseCents || 0)}.</p>
+      <div class="sect-h" style="margin-top:14px"><h2>Lançamentos na Caderneta</h2><span class="link">${novos.length}</span></div>
+      <div class="rows">${novos.length ? novos.map(rowTx).join('') : '<div class="empty"><div class="e2">Lance gastos da obra na categoria Obra.</div></div>'}</div>
+      <div style="height:10px"></div>`,
+    after: () => wireRows($('#sh-body'))
+  });
 }
 
 /* ========================= view: extrato ========================= */
@@ -495,7 +678,7 @@ function renderProjecao() {
     <button class="pm${k === 0 ? ' now' : ''}" data-ym="${x.ym}">
       <span class="mn">${ymShort(x.ym)}</span>
       <span class="flow">
-        <span class="l1">+${bare(x.ent)} · −${bare(x.sai)}${x.fat ? ` · fatura ${bare(x.fat)}` : ''}</span>
+        <span class="l1">+${bare(x.ent)} · −${bare(x.sai)}${x.fat ? ` · fatura ${bare(x.fat)}` : ''}${x.res ? ` · reserva ${bare(x.res)}` : ''}</span>
       </span>
       <span class="sal ${x.fim < 0 ? 'neg' : ''}">${bare(x.fim)}</span>
     </button>`).join('');
@@ -514,7 +697,7 @@ function renderProjecao() {
     <div class="sect">
       <div class="sect-h"><h2>Saldo esperado</h2><span class="link">fim de cada mês</span></div>
       <div class="rows proj">${rows}</div>
-      <p class="note">Parte do saldo real de hoje e aplica o que ainda está previsto. Faturas de cartão entram sozinhas no mês em que vencem.</p>
+      <p class="note">Parte do saldo real de hoje e aplica o que ainda está previsto. Faturas de cartão entram sozinhas no mês em que vencem, e a reserva de outras despesas entra pelo que ainda resta dela.</p>
     </div>`;
 
   $('#v-projecao').querySelectorAll('[data-ym]').forEach(b => b.onclick = () => {
@@ -526,13 +709,15 @@ function renderProjecao() {
 function renderContas() {
   const rows = accts().map(a => {
     if (a.kind === 'cartao') {
-      const tot = faturaTotal(a, state.ym, false);
-      const pago = faturaPaga(a, state.ym);
+      const comp = compFor(a, state.ym);
+      const tot = faturaTotal(a, comp, false);
+      const pago = faturaPaga(a, comp);
       const aberto = tot - pago;
-      const prev = tot - faturaTotal(a, state.ym, true);
+      const prev = tot - faturaTotal(a, comp, true);
       const pct = a.limitCents ? Math.min(100, Math.round(tot / a.limitCents * 100)) : 0;
       const sub = [
-        `vence ${dayOf(venceISO(a, state.ym))}/${venceYM(a, state.ym).slice(5, 7)}`,
+        `orçado ${bare(tot)}`,
+        `vence ${dayOf(venceISO(a, comp))}/${venceYM(a, comp).slice(5, 7)}`,
         pago ? `pago ${bare(pago)}` : null,
         prev ? `${bare(prev)} previsto` : null,
         a.limitCents ? `${pct}% do limite` : null
@@ -551,7 +736,7 @@ function renderContas() {
       <span class="amt ${b < 0 ? 'o' : ''}">${bare(b)}</span></button>`;
   }).join('');
 
-  const faturas = cards().reduce((s, a) => s + Math.max(0, faturaAberta(a, state.ym)), 0);
+  const faturas = cards().reduce((s, a) => s + Math.max(0, faturaAberta(a, compFor(a, state.ym))), 0);
   const saldo = saldoContas();
 
   $('#v-contas').innerHTML = `
@@ -572,7 +757,7 @@ function renderContas() {
   $('#v-contas').querySelectorAll('[data-acct]').forEach(b =>
     b.onclick = () => openAcct(byId(b.dataset.acct)));
   $('#v-contas').querySelectorAll('[data-pay]').forEach(b =>
-    b.onclick = e => { e.stopPropagation(); openPay(byId(b.dataset.pay), state.ym); });
+    b.onclick = e => { e.stopPropagation(); const a = byId(b.dataset.pay); openPay(a, compFor(a, state.ym)); });
   $('#add-acct').onclick = () => openAcct(null);
 }
 
@@ -644,6 +829,15 @@ function renderAjustes() {
     </div>
 
     <div class="sect">
+      <div class="sect-h"><h2>Outras despesas</h2></div>
+      <div class="rows">
+        <button class="set-row" id="s-res">
+          <div><div class="k">Reserva mensal padrão</div><div class="d">${reserva() ? `a partir de ${ymShort(reserva().startYM || ymOf(todayISO()))}; muda um mês só na tela do mês` : 'desligada'}</div></div>
+          <span class="v">${reserva() ? bare(reserva().defaultCents || 0) : 'ligar'}</span></button>
+      </div>
+    </div>
+
+    <div class="sect">
       <div class="sect-h"><h2>Backup</h2></div>
       <div class="rows"><div class="set-row">
         <div><div class="k">Registros guardados</div><div class="d">lançamentos, contas, categorias</div></div>
@@ -681,6 +875,13 @@ function renderAjustes() {
     CFG.who = CFG.people[(CFG.people.indexOf(CFG.who) + 1) % CFG.people.length];
     saveCfg(); renderAjustes();
   };
+  $('#s-res').onclick = () => askText('Reserva de outras despesas', fmtCents(reserva()?.defaultCents || 450000),
+    'Valor reservado todo mês. Deixe 0 para desligar.', v => {
+      const c = toCentsBR(v);
+      const r = reserva() || { id: RES_ID, t: 'res', name: 'Outras despesas', byYM: {}, startYM: ymOf(todayISO()), deleted: false };
+      r.defaultCents = c; r.deleted = c === 0 && !Object.keys(r.byYM || {}).length;
+      put(r); renderAjustes();
+    });
   $('#s-cats-out').onclick = () => openCats('out');
   $('#s-cats-in').onclick = () => openCats('in');
   $('#s-export').onclick = doExport;
@@ -743,9 +944,11 @@ function openEntry(existing) {
   draft = existing ? { ...existing } : {
     id: null, t: 'tx', kind: 'out', cents: 0, date: todayISO(), status: 'plan',
     cat: cats('out')[0]?.id || '', acct: banks()[0]?.id || accts()[0]?.id || '',
-    to: '', who: CFG.who, note: '', serie: '', deleted: false
+    to: '', who: CFG.who, note: '', serie: '', deleted: false, parts: [], useParts: false, res: false
   };
+  if (existing) draft.parts = (existing.parts || []).map(p => ({ ...p }));
   if (!existing) {
+    draft.res = !!byId(draft.cat)?.res;
     if (state.selDay) draft.date = dateIn(state.ym, state.selDay);
     else if (ymOf(todayISO()) !== state.ym) draft.date = dateIn(state.ym, 1);
     /* no mês corrente o normal é lançar o que já aconteceu */
@@ -783,6 +986,8 @@ function stepAmount() {
         const n = b.dataset.n;
         if (n === 'del') draft.cents = Math.floor(draft.cents / 10);
         else draft.cents = Math.min(99999999999, draft.cents * (n === '00' ? 100 : 10) + (+n || 0));
+        /* digitar o valor principal faz ele voltar a valer */
+        draft.useParts = false; draft.mainCents = draft.cents;
         $('#amt').textContent = fmtCents(draft.cents);
         $('#next').disabled = !draft.cents;
         if (navigator.vibrate) navigator.vibrate(8);
@@ -797,6 +1002,10 @@ function stepDetails(isEdit) {
   const catList = cats(draft.kind === 'in' ? 'in' : 'out');
   const done = isDone(draft);
   const cardWarn = !isX && isCard(draft.acct) && draft.kind === 'out';
+  const temRes = !!reserva() && draft.kind === 'out';
+  const parts = draft.parts || [];
+  const soma = parts.reduce((s, p) => s + (p.cents || 0), 0);
+  const principal = draft.useParts ? (draft.mainCents ?? draft.cents) : draft.cents;
 
   openSheet({
     title: isEdit ? 'Editar' : 'Detalhes',
@@ -807,8 +1016,21 @@ function stepDetails(isEdit) {
       <button id="amt-edit" style="display:block;width:100%;text-align:center;padding:2px 0 12px">
         <span class="num" style="font-size:12px;color:var(--muted)">R$</span>
         <div class="num" style="font-size:32px;font-weight:600;letter-spacing:-.03em;${draft.kind === 'in' ? 'color:var(--in)' : draft.kind === 'out' ? 'color:var(--out)' : ''}">${fmtCents(draft.cents)}</div>
-        <span style="font-size:11px;color:var(--muted)">toque para mudar o valor</span>
+        <span style="font-size:11px;color:var(--muted)">${draft.useParts ? 'soma do detalhe · toque para digitar o valor principal' : 'toque para mudar o valor'}</span>
       </button>
+      ${draft.planCents && draft.planCents !== draft.cents ? `<p class="note" style="text-align:center;margin:-6px 0 10px">Previsto era ${money(draft.planCents)}.</p>` : ''}
+
+      ${isX ? '' : `<div class="field"><label>O que compõe este valor <span style="font-weight:400;color:var(--faint)">(opcional)</span></label>
+        <div class="parts" id="parts">${parts.map((p, i) => `<div class="part">
+          <input data-pn="${i}" value="${esc(p.note || '')}" placeholder="item ${i + 1}">
+          <input data-pv="${i}" inputmode="decimal" value="${p.cents ? fmtCents(p.cents) : ''}" placeholder="0,00">
+          <button data-px="${i}" aria-label="Remover item">✕</button></div>`).join('')}</div>
+        <button class="chip sm" id="addpart" style="margin-top:6px">+ item</button>
+        ${parts.length ? `<div class="seg" id="useg" style="margin-top:9px">
+          <button data-u="main" aria-pressed="${!draft.useParts}">Vale o principal · ${bare(principal)}</button>
+          <button data-u="parts" aria-pressed="${!!draft.useParts}">Vale o detalhe · ${bare(soma)}</button></div>
+          ${soma !== principal ? `<p class="note">Diferença entre principal e detalhe: ${money(principal - soma)}.</p>` : ''}` : ''}
+      </div>`}
 
       <div class="seg" id="stseg">
         <button data-s="plan" aria-pressed="${!done}">Previsto</button>
@@ -824,6 +1046,11 @@ function stepDetails(isEdit) {
         <div class="chips" id="acctchips">${accts().map(a =>
       `<button class="chip sm" data-acct="${a.id}" aria-pressed="${draft.acct === a.id}">${esc(a.name)}</button>`).join('')}</div>
         ${cardWarn ? '<p class="note">Compra no cartão não mexe no saldo da conta. Ela entra na fatura, e a conta só cai quando você pagar a fatura em Contas.</p>' : ''}</div>
+
+      ${temRes ? `<div class="field"><label>Abate das outras despesas</label>
+        <div class="seg" id="resseg">
+          <button data-r="0" aria-pressed="${!draft.res}">Não</button>
+          <button data-r="1" aria-pressed="${!!draft.res}">Sim, sai da reserva</button></div></div>` : ''}
 
       ${isX ? `<div class="field"><label>Entra em</label>
         <div class="chips" id="tochips">${accts().filter(a => a.id !== draft.acct).map(a =>
@@ -852,7 +1079,32 @@ function stepDetails(isEdit) {
         draft.status = b.dataset.s; readFields(); stepDetails(isEdit);
       });
       $('#catchips')?.querySelectorAll('[data-cat]').forEach(b => b.onclick = () => {
-        draft.cat = b.dataset.cat; readFields(); stepDetails(isEdit);
+        draft.cat = b.dataset.cat;
+        if (!isEdit) draft.res = !!byId(draft.cat)?.res;
+        readFields(); stepDetails(isEdit);
+      });
+      $('#resseg')?.querySelectorAll('[data-r]').forEach(b => b.onclick = () => {
+        draft.res = b.dataset.r === '1'; readFields(); stepDetails(isEdit);
+      });
+      $('#addpart')?.addEventListener('click', () => {
+        readFields();
+        draft.parts = [...(draft.parts || []), { id: uid(), note: '', cents: 0 }];
+        stepDetails(isEdit);
+        setTimeout(() => $(`[data-pn="${draft.parts.length - 1}"]`)?.focus(), 60);
+      });
+      $('#parts')?.querySelectorAll('[data-px]').forEach(b => b.onclick = () => {
+        readFields();
+        draft.parts.splice(+b.dataset.px, 1);
+        if (!draft.parts.length && draft.useParts) { draft.useParts = false; draft.cents = draft.mainCents ?? draft.cents; }
+        applyParts(); stepDetails(isEdit);
+      });
+      /* mudar um valor do detalhe atualiza a soma na hora, sem redesenhar enquanto digita */
+      $('#parts')?.querySelectorAll('[data-pv]').forEach(i => i.onchange = () => { readFields(); applyParts(); stepDetails(isEdit); });
+      $('#useg')?.querySelectorAll('[data-u]').forEach(b => b.onclick = () => {
+        readFields();
+        if (b.dataset.u === 'parts') { if (!draft.useParts) draft.mainCents = draft.cents; draft.useParts = true; }
+        else { draft.useParts = false; draft.cents = draft.mainCents ?? draft.cents; }
+        applyParts(); stepDetails(isEdit);
       });
       $('#newcat')?.addEventListener('click', () => askText('Nova categoria', '', 'ex.: Farmácia', v => {
         const n = v.trim(); if (!n) return;
@@ -880,10 +1132,23 @@ function stepDetails(isEdit) {
   function readFields() {
     const d = $('#f-date'); if (d) draft.date = d.value || draft.date;
     const n = $('#f-note'); if (n) draft.note = n.value.trim();
+    (draft.parts || []).forEach((p, i) => {
+      const pn = $(`[data-pn="${i}"]`), pv = $(`[data-pv="${i}"]`);
+      if (pn) p.note = pn.value.trim();
+      if (pv) p.cents = toCentsBR(pv.value);
+    });
+  }
+  /* com o detalhe valendo, o valor do lançamento é a soma dos itens */
+  function applyParts() {
+    if (draft.useParts) draft.cents = partsSum(draft);
   }
 
   function saveDraft() {
     readFields();
+    draft.parts = (draft.parts || []).filter(p => p.cents || p.note);
+    if (!draft.parts.length) draft.useParts = false;
+    applyParts();
+    if (!draft.useParts) draft.mainCents = draft.cents;
     if (!draft.cents) return toast('Informe o valor.');
     if (draft.kind === 'xfer' && !draft.to) return toast('Escolha a conta de destino.');
     if (draft.kind !== 'xfer' && !draft.cat) return toast('Escolha uma categoria.');
@@ -913,7 +1178,9 @@ function stepDetails(isEdit) {
               put(draft);
               irmaos.forEach(x => {
                 x.cents = draft.cents; x.cat = draft.cat; x.acct = draft.acct;
-                x.who = draft.who; x.note = draft.note; x.kind = draft.kind;
+                x.who = draft.who; x.note = draft.note; x.kind = draft.kind; x.res = draft.res;
+                x.parts = (draft.parts || []).map(p => ({ ...p, id: uid() }));
+                x.useParts = draft.useParts; x.mainCents = draft.mainCents;
               });
               putMany(irmaos); closeSheet(); render(); toast(`${irmaos.length + 1} lançamentos atualizados.`);
             }
@@ -1073,10 +1340,18 @@ function editCat(c, kind) {
     right: 'Salvar', onRight: save,
     html: `<div class="field"><label>Nome</label><input id="c-name" value="${esc(c.name)}"></div>
       ${kind === 'out' ? `<div class="field"><label>Limite mensal (R$)</label>
-        <input id="c-bud" type="text" inputmode="decimal" value="${c.budgetCents ? (c.budgetCents / 100).toFixed(2).replace('.', ',') : ''}" placeholder="sem limite"></div>` : ''}
+        <input id="c-bud" type="text" inputmode="decimal" value="${c.budgetCents ? (c.budgetCents / 100).toFixed(2).replace('.', ',') : ''}" placeholder="sem limite"></div>
+        <div class="field"><label>Lançamentos novos desta categoria</label>
+          <div class="seg" id="c-res">
+            <button data-r="0" aria-pressed="${!c.res}">Não abatem</button>
+            <button data-r="1" aria-pressed="${!!c.res}">Abatem das outras despesas</button></div></div>` : ''}
       <button class="btn" id="c-save">Salvar</button>
       <button class="btn danger" id="c-del">Remover</button><div style="height:8px"></div>`,
     after: () => {
+      $('#c-res')?.querySelectorAll('[data-r]').forEach(b => b.onclick = () => {
+        c._res = b.dataset.r === '1';
+        $('#c-res').querySelectorAll('[data-r]').forEach(x => x.setAttribute('aria-pressed', (x.dataset.r === '1') === c._res));
+      });
       $('#c-save').onclick = save;
       $('#c-del').onclick = () => {
         if (confirm('Remover esta categoria? Lançamentos antigos ficam sem categoria.')) {
@@ -1091,14 +1366,16 @@ function editCat(c, kind) {
     if (kind === 'out') {
       const v = parseFloat(String($('#c-bud').value || '').replace(/\./g, '').replace(',', '.'));
       c.budgetCents = isNaN(v) ? 0 : Math.round(v * 100);
+      if (c._res !== undefined) c.res = c._res;
     }
+    delete c._res;
     put(c); openCats(kind); render(); toast('Categoria salva.');
   }
 }
 
 /* ========================= backup ========================= */
 function doExport() {
-  const blob = new Blob([JSON.stringify({ app: 'caderneta', v: 2, at: now(), recs: Object.values(DB.recs) }, null, 1)],
+  const blob = new Blob([JSON.stringify({ app: 'caderneta', v: 3, at: now(), recs: Object.values(DB.recs) }, null, 1)],
     { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
@@ -1115,11 +1392,54 @@ function doImport() {
       const j = JSON.parse(await f.text());
       const recs = Array.isArray(j) ? j : j.recs;
       if (!Array.isArray(recs)) throw new Error('formato');
-      const n = mergeRecs(recs);
+      const n = restoreRecs(recs);
       render(); toast(`${n} registro${n === 1 ? '' : 's'} restaurado${n === 1 ? '' : 's'}.`);
-    } catch (e) { toast('Arquivo não reconhecido.'); }
+      if (n && CFG.scriptUrl) sync({ interactive: true });
+    } catch (e) { console.error(e); toast('Arquivo não reconhecido.'); }
   };
   i.click();
+}
+/* Restaurar entra como alteração nova deste aparelho: ganha updatedAt de agora,
+   senão a sincronização acha que o outro celular já tem e não envia.
+   Conta e categoria com o mesmo nome de uma que já existe aqui são a mesma:
+   os lançamentos passam a apontar para a daqui, sem criar duplicada. */
+function restoreRecs(incoming) {
+  const norm = s => String(s || '').trim().toLowerCase();
+  const local = {};
+  for (const r of Object.values(DB.recs)) {
+    if (r.deleted) continue;
+    if (r.t === 'cat') local['cat|' + r.kind + '|' + norm(r.name)] = r.id;
+    if (r.t === 'acct') local['acct|' + norm(r.name)] = r.id;
+  }
+  const remap = {};
+  for (const r of incoming) {
+    if (!r || !r.id || DB.recs[r.id]) continue;
+    const k = r.t === 'cat' ? 'cat|' + r.kind + '|' + norm(r.name) : r.t === 'acct' ? 'acct|' + norm(r.name) : null;
+    if (k && local[k]) remap[r.id] = local[k];
+  }
+  const t = now();
+  let n = 0;
+  for (const src of incoming) {
+    if (!src || !src.id) continue;
+    if (remap[src.id]) {
+      /* mesma conta/categoria: leva só o que a daqui não tem (saldo inicial, limites, obra) */
+      const cur = DB.recs[remap[src.id]];
+      const extra = {};
+      for (const f of ['openCents', 'closeDay', 'dueDay', 'proj', 'res'])
+        if (src[f] !== undefined && JSON.stringify(src[f]) !== JSON.stringify(cur[f])) extra[f] = src[f];
+      if (Object.keys(extra).length) { Object.assign(cur, extra, { updatedAt: t }); n++; }
+      continue;
+    }
+    const r = { ...src };
+    for (const f of ['acct', 'to', 'cat']) if (r[f] && remap[r[f]]) r[f] = remap[r[f]];
+    const cur = DB.recs[r.id];
+    if (cur && (cur.updatedAt || 0) >= (r.updatedAt || 0)) continue;
+    r.updatedAt = t;
+    DB.recs[r.id] = r;
+    n++;
+  }
+  if (n) { saveDB(); scheduleSync(); }
+  return n;
 }
 
 /* ========================= boot ========================= */
