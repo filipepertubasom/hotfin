@@ -812,6 +812,9 @@ function renderAjustes() {
         <button class="set-row" id="s-pass">
           <div><div class="k">Senha</div><div class="d">a mesma nos dois celulares</div></div>
           <span class="v">${CFG.pass ? '••••••••' : 'definir'}</span></button>
+        <button class="set-row" id="s-share">
+          <div><div class="k">Compartilhar com outro celular</div><div class="d">QR code: abre o app já ligado a este script</div></div>
+          <span class="v">abrir</span></button>
         <button class="set-row" id="s-device">
           <div><div class="k">Nome deste aparelho</div><div class="d">só para você se localizar</div></div>
           <span class="v">${esc(CFG.deviceName)}</span></button>
@@ -886,6 +889,7 @@ function renderAjustes() {
   });
   $('#s-pass').onclick = () => askText('Senha de sincronização', CFG.pass,
     'exatamente a mesma do script', v => { CFG.pass = v.trim(); saveCfg(); renderAjustes(); });
+  $('#s-share').onclick = openShare;
   $('#s-device').onclick = () => askText('Nome deste aparelho', CFG.deviceName,
     'ex.: Celular do Filipe', v => { CFG.deviceName = v.trim() || 'Celular'; saveCfg(); renderAjustes(); });
   $('#s-auto').onclick = () => { CFG.autoSync = !CFG.autoSync; saveCfg(); renderAjustes(); };
@@ -1477,6 +1481,77 @@ function restoreRecs(incoming) {
   return n;
 }
 
+/* ========================= compartilhar por QR ========================= */
+/* O convite leva o endereço do script e quem vai usar o aparelho, depois do #
+   (o # não vai para o servidor). A senha nunca vai no convite: é digitada lá. */
+const SCRIPT_RE = /^https:\/\/script\.google(usercontent)?\.com\//;
+const b64e = s => btoa(String.fromCharCode(...new TextEncoder().encode(s))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const b64d = s => new TextDecoder().decode(Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0)));
+
+function inviteLink(who) {
+  return location.origin + location.pathname + '#c=' + b64e(JSON.stringify({ u: CFG.scriptUrl, w: who, p: CFG.people }));
+}
+function openShare() {
+  if (!CFG.scriptUrl) return toast('Defina o endereço do script antes de compartilhar.');
+  let who = CFG.people.find(p => p !== CFG.who) || CFG.who;
+  const paint = () => {
+    const qr = qrcode(0, 'M'); qr.addData(inviteLink(who)); qr.make();
+    $('#qr').innerHTML = qr.createSvgTag({ cellSize: 4, margin: 4, scalable: true });
+    $('#qr-who').querySelectorAll('[data-w]').forEach(b => b.setAttribute('aria-pressed', b.dataset.w === who));
+  };
+  openSheet({
+    title: 'Compartilhar', left: 'Fechar',
+    html: `<p class="note" style="margin:0 2px 10px;font-size:12.5px">Aponte a câmera do outro celular para o código.
+        O app abre já ligado aos mesmos dados; lá só falta digitar a senha uma vez.</p>
+      <div class="seg" id="qr-who">${CFG.people.map(p => `<button data-w="${esc(p)}">Para ${esc(p)}</button>`).join('')}</div>
+      <div id="qr" style="background:#fff;border-radius:14px;padding:10px;max-width:290px;margin:0 auto 12px"></div>
+      <button class="btn ghost" id="qr-copy">${navigator.share ? 'Enviar o link' : 'Copiar o link'}</button>
+      <p class="note">A senha não vai no código nem no link. Passe a senha pessoalmente, não por mensagem.</p>
+      <div style="height:6px"></div>`,
+    after: () => {
+      paint();
+      $('#qr-who').querySelectorAll('[data-w]').forEach(b => b.onclick = () => { who = b.dataset.w; paint(); });
+      $('#qr-copy').onclick = async () => {
+        const url = inviteLink(who);
+        try {
+          if (navigator.share) await navigator.share({ title: 'Caderneta', url });
+          else { await navigator.clipboard.writeText(url); toast('Link copiado.'); }
+        } catch (e) { /* cancelado */ }
+      };
+    }
+  });
+}
+/* chegou por um convite: liga o script, escolhe a pessoa e pede a senha */
+function readInvite() {
+  const m = location.hash.match(/^#c=([\w-]+)/);
+  if (!m) return false;
+  history.replaceState(null, '', location.pathname + location.search);
+  let inv;
+  try { inv = JSON.parse(b64d(m[1])); } catch (e) { inv = null; }
+  if (!inv || !SCRIPT_RE.test(inv.u || '')) { toast('Convite inválido.'); return false; }
+  /* aparelho novo: tira as contas e categorias de exemplo, a casa já tem as suas */
+  const recs = Object.values(DB.recs);
+  if (recs.length && recs.every(r => String(r.id).startsWith('seed-') && r.updatedAt === 1)) { DB.recs = {}; saveDB(); }
+  if (CFG.scriptUrl !== inv.u) { CFG.scriptUrl = inv.u; CFG.lastSeq = 0; CFG.pushedAt = 0; }
+  if (Array.isArray(inv.p) && inv.p.length) CFG.people = inv.p.map(String);
+  if (inv.w && CFG.people.includes(inv.w)) { CFG.who = inv.w; CFG.deviceName = 'Celular ' + inv.w; }
+  saveCfg();
+  askPass(`Olá${inv.w ? ', ' + inv.w : ''}! Digite a senha da Caderneta para trazer os dados.`);
+  return true;
+}
+function askPass(msg) {
+  openSheet({
+    title: 'Senha', right: 'Entrar',
+    html: `<p class="note" style="margin:0 2px 10px;font-size:12.5px">${esc(msg)}</p>
+      <div class="field"><input id="ask" type="password" autocomplete="current-password"></div><div style="height:6px"></div>`,
+    onRight: () => {
+      const v = $('#ask').value.trim(); if (!v) return;
+      CFG.pass = v; saveCfg(); closeSheet(); sync({ interactive: true });
+    },
+    after: () => setTimeout(() => $('#ask').focus(), 120)
+  });
+}
+
 /* ========================= boot ========================= */
 loadLocal();
 applyTheme();
@@ -1490,10 +1565,11 @@ $('#mnext').onclick = () => { state.ym = shiftYM(state.ym, 1); state.selDay = 0;
 addEventListener('scroll', () => $('header.top').classList.toggle('stuck', scrollY > 6), { passive: true });
 addEventListener('keydown', e => { if (e.key === 'Escape') closeSheet(); });
 
+const invited = readInvite();
 render();
 
 if ('serviceWorker' in navigator) addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => { }));
 if (CFG.scriptUrl) {
-  setTimeout(() => sync(), 1200);
+  if (!invited) setTimeout(() => sync(), 1200);
   addEventListener('visibilitychange', () => { if (!document.hidden) sync(); });
 }
