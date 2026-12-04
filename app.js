@@ -560,7 +560,7 @@ mq.addEventListener?.('change', () => { if (CFG.theme === 'auto') applyTheme(); 
 
 /* ========================= navegação ========================= */
 const state = { tab: 'mes', ym: todayISO().slice(0, 7), selDay: 0, who: 'todos', q: '', filtro: 'todos' };
-const TITLES = { mes: 'Mês', extrato: 'Extrato', projecao: 'Projeção', contas: 'Contas', ajustes: 'Ajustes' };
+const TITLES = { mes: 'Mês', extrato: 'Extrato', projecao: 'Projeção', contas: 'Contas', ajustes: 'Ajustes', ajuda: 'Ajuda' };
 
 function go(tab) {
   state.tab = tab;
@@ -569,7 +569,7 @@ function go(tab) {
   document.querySelectorAll('.view').forEach(v => v.classList.remove('on'));
   $('#v-' + tab).classList.add('on');
   $('#vtitle').textContent = TITLES[tab];
-  $('#monthbar').classList.toggle('hide', tab === 'ajustes' || tab === 'projecao');
+  $('#monthbar').classList.toggle('hide', tab === 'ajustes' || tab === 'projecao' || tab === 'ajuda');
   window.scrollTo({ top: 0 });
   render();
 }
@@ -578,7 +578,7 @@ function render() {
   try { PEND = pendencias().length; } catch (e) { console.error(e); PEND = 0; }
   $('#gear').classList.toggle('dot-on', PEND > 0);
   ({ mes: renderMes, extrato: renderExtrato, projecao: renderProjecao,
-     contas: renderContas, ajustes: renderAjustes }[state.tab])();
+     contas: renderContas, ajustes: renderAjustes, ajuda: renderAjuda }[state.tab])();
   $('#mlabel').textContent = ymLabel(state.ym).replace(/^./, c => c.toUpperCase());
 }
 
@@ -772,7 +772,7 @@ function renderMes() {
       <div class="track"><i style="width:${pct}%" class="${over ? 'over' : ''}"></i></div>
       <div class="sub">${bud ? (over ? `${money(v - bud)} acima do limite` : `${pct}% do limite de ${money(bud)}`)
       : `${pct}% dos gastos do mês`}</div></div>`;
-  }).join('') : `<div class="empty"><div class="e1">Mês em branco</div><div class="e2">Toque no + para cadastrar o que já está planejado.</div></div>`;
+  }).join('') : `<div class="empty"><div class="e1">Mês em branco</div><div class="e2">Toque no + para cadastrar o que já está planejado.<br><button class="link" onclick="go('ajuda')" style="margin-top:8px;font-weight:600;color:var(--accent)">Primeira vez aqui? Veja os primeiros passos</button></div></div>`;
 
   /* compras no cartão aparecem no bloco Cartões, não na lista de pendentes */
   const pend = list.filter(x => !isDone(x) && !(isCard(x.acct) && (x.kind === 'out' || x.kind === 'in')))
@@ -1864,7 +1864,9 @@ function renderAjustes() {
           <div><div class="k">Senha</div><div class="d">a mesma nos dois celulares</div></div>
           <span class="v">${CFG.pass ? '••••••••' : 'definir'}</span></button>
         <button class="set-row" id="s-share">
-          <div><div class="k">Compartilhar</div><div class="d">${CFG.book ? 'QR code para outro celular usar este orçamento' : 'QR code: mesmo orçamento, ou um separado para amigos'}</div></div>
+          <div><div class="k">Compartilhar</div><div class="d">${CFG.book
+            ? 'chamar quem divide este orçamento com você (marido, esposa): a pessoa vê tudo e entra com a mesma senha'
+            : 'mesmo orçamento: quem divide as contas com você e vê tudo · separado: pai, mãe, amigos, cada um com o seu e a própria senha'}</div></div>
           <span class="v">abrir</span></button>
         <button class="set-row" id="s-device">
           <div><div class="k">Nome deste aparelho</div><div class="d">só para você se localizar</div></div>
@@ -2867,31 +2869,60 @@ async function enviarLink(url) {
   } catch (e) { /* cancelado */ }
 }
 
-function openShare(modo = 'mesmo') {
+function openShare(modo = 'mesmo', para = null) {
   if (!CFG.scriptUrl) return toast('Defina o endereço do script antes de compartilhar.');
   const dono = !CFG.book;
-  let who = CFG.people.find(p => p !== CFG.who) || CFG.who;
+  const outros = CFG.people.filter(p => p !== CFG.who);
+  let who = para || outros[0] || '';
+  const passos = l => `<ol class="passos">${l.map(t => `<li>${t}</li>`).join('')}</ol>`;
   const abas = dono ? `<div class="seg" id="sh-modo">
       <button data-m="mesmo" aria-pressed="${modo === 'mesmo'}">Mesmo orçamento</button>
       <button data-m="novo" aria-pressed="${modo === 'novo'}">Orçamento separado</button></div>` : '';
-  const mesmo = `<p class="note" style="margin:0 2px 10px;font-size:12.5px">Para quem divide este orçamento com você. Aponte a câmera do outro celular para o código:
-        o app abre já ligado aos mesmos dados e lá só falta digitar a senha uma vez.</p>
-      <div class="seg" id="qr-who">${CFG.people.map(p => `<button data-w="${esc(p)}">Para ${esc(p)}</button>`).join('')}</div>
+
+  /* quem divide ESTE orçamento: entra com a mesma senha e vê tudo */
+  const intro = `<div class="share-box"><b>Para quem divide as contas com você</b>, como marido ou esposa.
+      A pessoa vê e altera todos os lançamentos deste orçamento e entra com ${dono ? 'a sua senha da Caderneta' : 'a mesma senha que você criou'}.</div>
+    ${dono ? `<div class="share-box warn">Pai, mãe ou amigos que querem controlar o próprio dinheiro não entram aqui: use
+      <button class="link" id="sh-ir-novo">Orçamento separado</button>. Assim eles não veem o seu orçamento.</div>` : ''}`;
+  const pedirNome = `${intro}
+      <div class="field"><label>Nome de quem vai usar o outro celular</label>
+        <input id="qr-nome" autocapitalize="words" autocomplete="off" placeholder="ex.: Ana"></div>
+      <button class="btn" id="qr-gerar">Mostrar o QR code</button>
+      <button class="link" id="qr-eu" style="display:block;margin:12px auto 0">É para mim, em outro aparelho</button>`;
+  const eu = who === CFG.who;
+  const mesmo = `${intro}
+      <div class="chips wrap" id="qr-who" style="margin:2px 0 10px">${[...outros, CFG.who].map(p =>
+        `<button class="chip sm" data-w="${esc(p)}">${p === CFG.who ? 'Para mim (outro aparelho)' : 'Para ' + esc(p)}</button>`).join('')}
+        <button class="chip sm" id="qr-mais">+ outra pessoa</button></div>
+      ${passos([
+        `No outro celular, aponte a câmera para o código abaixo, ou ${navigator.share ? 'envie' : 'copie'} o link.`,
+        `O app abre já ligado a este orçamento${eu ? '' : `, com o nome <b>${esc(who)}</b>`}.`,
+        `${eu ? 'Digite' : `${esc(who)} digita`} a senha ${dono ? 'da Caderneta' : 'deste orçamento'} uma vez só. Passe a senha pessoalmente, nunca por mensagem.`
+      ])}
       ${QR_BOX}
       <button class="btn ghost" id="qr-copy">${navigator.share ? 'Enviar o link' : 'Copiar o link'}</button>
-      <p class="note">A senha não vai no código nem no link. Passe a senha pessoalmente, não por mensagem.</p>`;
-  const novo = `<p class="note" style="margin:0 2px 10px;font-size:12.5px">Para amigos e família usarem a Caderneta com um orçamento só deles.
-        Cada convite cria um orçamento vazio, com arquivo próprio no seu Google Drive. A pessoa escolhe a própria senha no primeiro acesso;
-        a sua senha não abre o orçamento dela, nem a dela abre o seu.</p>
-      <div class="field"><label>Para quem (só para você lembrar)</label><input id="nb-label" placeholder="ex.: Ana e Pedro"></div>
+      <p class="note">A senha não vai no código nem no link.</p>`;
+
+  /* orçamento separado: vazio, só da pessoa, com a senha dela */
+  const novo = `<div class="share-box"><b>Para pai, mãe, amigos</b>: cada convite cria um orçamento novo e vazio, só da pessoa,
+        com a senha que ela mesma cria. Ela não vê o seu orçamento, e a sua senha não abre o dela.
+        Os dados ficam num arquivo separado no seu Google Drive.</div>
+      ${passos([
+        'Escreva para quem é e toque em Gerar convite.',
+        'Mostre o QR code ou envie o link. A pessoa abre, escolhe o nome dela e cria uma senha dela.',
+        'Para dividir com quem mora com ela (a esposa, por exemplo), ela mesma compartilha pelo app dela, em Ajustes › Compartilhar, e a outra pessoa entra com a mesma senha.'
+      ])}
+      <div class="field"><label>Para quem (só para você lembrar)</label><input id="nb-label" placeholder="ex.: Pai e mãe"></div>
       <button class="btn" id="nb-gerar">Gerar convite</button>
       <div id="nb-out" style="margin-top:12px"></div>
       <button class="btn ghost" id="nb-lista" style="margin-top:8px">Ver orçamentos já criados</button>`;
+
   openSheet({
     title: 'Compartilhar', left: 'Fechar',
-    html: `${abas}${modo === 'novo' && dono ? novo : mesmo}<div style="height:6px"></div>`,
+    html: `${abas}${modo === 'novo' && dono ? novo : who ? mesmo : pedirNome}<div style="height:6px"></div>`,
     after: () => {
       $('#sh-modo')?.querySelectorAll('[data-m]').forEach(b => b.onclick = () => openShare(b.dataset.m));
+      $('#sh-ir-novo')?.addEventListener('click', () => openShare('novo'));
       if (modo === 'novo' && dono) {
         $('#nb-lista').onclick = openBooks;
         $('#nb-gerar').onclick = async () => {
@@ -2904,21 +2935,43 @@ function openShare(modo = 'mesmo') {
         };
         return;
       }
-      const paint = () => {
-        qrInto('#qr', inviteLink(who));
-        $('#qr-who').querySelectorAll('[data-w]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.w === who)));
-      };
-      paint();
-      $('#qr-who').querySelectorAll('[data-w]').forEach(b => b.onclick = () => { who = b.dataset.w; paint(); });
+      if (!who) {
+        const gerar = () => {
+          const nome = $('#qr-nome').value.trim().replace(/\s+/g, ' ').slice(0, 30);
+          if (!nome) return toast('Escreva o nome de quem vai usar o outro celular.');
+          openShare(modo, addPessoa(nome));
+        };
+        $('#qr-gerar').onclick = gerar;
+        $('#qr-nome').onkeydown = e => { if (e.key === 'Enter') gerar(); };
+        $('#qr-eu').onclick = () => openShare(modo, CFG.who);
+        setTimeout(() => $('#qr-nome')?.focus(), 120);
+        return;
+      }
+      qrInto('#qr', inviteLink(who));
+      $('#qr-who').querySelectorAll('[data-w]').forEach(b => {
+        b.setAttribute('aria-pressed', String(b.dataset.w === who));
+        b.onclick = () => openShare(modo, b.dataset.w);
+      });
+      $('#qr-mais').onclick = () => askText('Quem vai usar o outro celular?', '', 'só o nome, ex.: Ana', v => {
+        const nome = v.trim().replace(/\s+/g, ' ').slice(0, 30);
+        openShare(modo, nome ? addPessoa(nome) : who);
+      });
       $('#qr-copy').onclick = () => enviarLink(inviteLink(who));
     }
   });
+}
+/* põe o nome na lista de quem lança (vai junto no convite) e devolve como ficou gravado */
+function addPessoa(nome) {
+  const ja = CFG.people.find(p => p.toLowerCase() === nome.toLowerCase());
+  if (ja) return ja;
+  CFG.people = [...CFG.people, nome]; saveCfg();
+  return nome;
 }
 function mostrarConvite(book, label) {
   openSheet({
     title: label ? `Convite · ${label}` : 'Convite', left: 'Voltar', onLeft: () => openShare('novo'),
     html: `<p class="note" style="margin:0 2px 10px;font-size:12.5px">A pessoa aponta a câmera para o código, escolhe o nome e cria a senha dela.
-        O mesmo código serve para quem for dividir esse orçamento com ela, usando a mesma senha.</p>
+        Para dividir com quem mora com ela, ela compartilha pelo app dela (Ajustes › Compartilhar), ou manda este mesmo código: a outra pessoa entra com a mesma senha.</p>
       ${QR_BOX}
       <button class="btn ghost" id="qr-copy">${navigator.share ? 'Enviar o link' : 'Copiar o link'}</button>
       <p class="note">O convite vale até você remover o orçamento em Ajustes › Compartilhar › Ver orçamentos já criados.</p>
@@ -3025,6 +3078,7 @@ seed();
 migrarProjetos();
 
 document.querySelectorAll('nav.tabs button[data-tab]').forEach(b => b.onclick = () => go(b.dataset.tab));
+if (!CFG.ajudaVista) document.querySelector('nav.tabs button[data-tab="ajuda"]')?.classList.add('novo');
 $('#fab').onclick = () => openEntry(null);
 $('#gear').onclick = () => go('ajustes');
 $('#mprev').onclick = () => { state.ym = shiftYM(state.ym, -1); state.selDay = 0; render(); };

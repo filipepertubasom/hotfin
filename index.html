@@ -215,16 +215,17 @@ nav.tabs{
   display:flex;justify-content:center;
 }
 nav.tabs .inner{width:100%;max-width:540px;display:grid;
-  grid-template-columns:1fr 1fr 62px 1fr 1fr;align-items:center}
+  grid-template-columns:repeat(6,1fr);align-items:center}
 nav.tabs button{display:flex;flex-direction:column;align-items:center;gap:2px;padding:5px 0;color:var(--muted)}
 nav.tabs button[aria-current="page"]{color:var(--ink)}
 nav.tabs .lb{font-family:var(--disp);font-size:9px;font-weight:600;letter-spacing:.03em}
 nav.tabs svg{width:19px;height:19px;stroke:currentColor;fill:none;stroke-width:1.7;
   stroke-linecap:round;stroke-linejoin:round}
-.fab{justify-self:center;width:47px;height:47px;border-radius:16px;background:var(--ink);
-  color:var(--bg);display:grid;place-items:center;box-shadow:var(--shadow-lg);margin-top:-12px}
-.fab svg{width:21px;height:21px;stroke-width:2.2}
-.fab:active{transform:scale(.94)}
+nav.tabs .fab{color:var(--ink)}
+.fab .fab-ic{width:34px;height:23px;margin:-2px 0;border-radius:8px;background:var(--ink);color:var(--bg);
+  display:grid;place-items:center;box-shadow:var(--shadow)}
+nav.tabs .fab .fab-ic svg{width:16px;height:16px;stroke-width:2.5}
+.fab:active .fab-ic{transform:scale(.94)}
 
 /* ---------- sheet ---------- */
 .scrim{position:fixed;inset:0;background:rgba(10,16,14,.5);z-index:50;opacity:0;
@@ -366,6 +367,38 @@ button.catline:active{background:var(--surface-2)}
 .cf-v span{flex:0 0 64px;color:var(--muted);font-size:11.5px}
 .cf-v.alt{color:var(--muted)}
 .lx-q{font-size:11.5px;color:var(--muted);margin-top:2px}
+.share-box{padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius);background:var(--surface);font-size:12.5px;line-height:1.5;margin:0 0 10px}
+.share-box.warn{border-color:var(--out);background:var(--out-soft)}
+.share-box .link{font:inherit;font-weight:600;color:var(--ink);text-decoration:underline;padding:0}
+.passos{margin:4px 2px 12px;padding-left:20px;font-size:12.5px;line-height:1.55}
+.passos li{margin-bottom:4px}
+nav.tabs button.novo{position:relative}
+nav.tabs button.novo::after{content:'';position:absolute;top:3px;left:calc(50% + 6px);width:7px;height:7px;border-radius:50%;background:var(--out)}
+.aj-ini{padding:13px 14px}
+.aj-h{font-family:var(--disp);font-weight:600;font-size:14px}
+.aj-passos{margin:0;padding:0;list-style:none;counter-reset:p}
+.aj-passos li{display:flex;align-items:center;gap:10px;padding:9px 0;border-top:1px solid var(--line);counter-increment:p}
+.aj-passos li::before{content:counter(p);flex:0 0 22px;height:22px;border-radius:50%;background:var(--ink);color:var(--bg);display:grid;place-items:center;font-size:11px;font-weight:600}
+.aj-passos li>div{flex:1;min-width:0;font-size:12.5px;line-height:1.4}
+.aj-d{color:var(--muted);font-size:11.5px;margin-top:1px}
+.aj-passos .chip{flex:0 0 auto}
+.aj-list{border:1px solid var(--line);border-radius:var(--radius);background:var(--surface)}
+details.aj{border-bottom:1px solid var(--line);scroll-margin-top:80px}
+details.aj:last-child{border-bottom:0}
+details.aj summary{list-style:none;cursor:pointer;padding:12px 14px;font-size:13px;font-weight:500;display:flex;flex-direction:column;gap:2px;position:relative;padding-right:34px}
+details.aj summary::-webkit-details-marker{display:none}
+details.aj summary::after{content:'+';position:absolute;right:14px;top:50%;transform:translateY(-50%);color:var(--muted);font-size:17px;font-weight:400}
+details.aj[open] summary::after{content:'−'}
+.aj-s{font-size:10.5px;color:var(--muted);font-weight:400;text-transform:uppercase;letter-spacing:.04em}
+.aj-b{padding:0 14px 13px;font-size:12.5px;line-height:1.55}
+.aj-b p{margin:0 0 8px}
+.aj-b .passos{margin:0 0 8px}
+.aj-ir{margin-top:2px}
+.sect[data-secao]{scroll-margin-top:80px}
+.glos{margin:0}
+.glos dt{font-weight:600;margin-top:8px}
+.glos dd{margin:1px 0 0;color:var(--muted)}
+#v-ajuda mark{background:color-mix(in srgb,var(--accent) 30%,transparent);color:inherit;border-radius:3px;padding:0 1px}
 .kv em{font-style:normal;color:var(--out);font-weight:600}
 .rev-amt{text-align:center;font-family:var(--mono);font-size:28px;font-weight:600;letter-spacing:-.03em;padding-top:2px}
 .rev-amt.o{color:var(--out)}
@@ -406,11 +439,16 @@ button.catline:active{background:var(--surface-2)}
     <section class="view" id="v-projecao"></section>
     <section class="view" id="v-contas"></section>
     <section class="view" id="v-ajustes"></section>
+    <section class="view" id="v-ajuda"></section>
   </main>
 </div>
 
 <nav class="tabs">
   <div class="inner">
+    <button class="fab" id="fab" aria-label="Lançar">
+      <span class="fab-ic"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></span>
+      <span class="lb">Lançar</span>
+    </button>
     <button data-tab="mes" aria-current="page">
       <svg viewBox="0 0 24 24"><path d="M3 17l5-6 4 4 5-8 4 5"/><path d="M3 21h18"/></svg>
       <span class="lb">Mês</span>
@@ -419,9 +457,6 @@ button.catline:active{background:var(--surface-2)}
       <svg viewBox="0 0 24 24"><path d="M6 3h12v18l-3-2-3 2-3-2-3 2z"/><path d="M9 8h6M9 12h6"/></svg>
       <span class="lb">Extrato</span>
     </button>
-    <button class="fab" id="fab" aria-label="Lançar">
-      <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
-    </button>
     <button data-tab="projecao">
       <svg viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg>
       <span class="lb">Projeção</span>
@@ -429,6 +464,10 @@ button.catline:active{background:var(--surface-2)}
     <button data-tab="contas">
       <svg viewBox="0 0 24 24"><rect x="2.5" y="5.5" width="19" height="13" rx="2.5"/><path d="M2.5 10h19"/></svg>
       <span class="lb">Contas</span>
+    </button>
+    <button data-tab="ajuda">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.4a2.5 2.5 0 1 1 3.4 2.4c-.6.3-1 .8-1 1.5v.5"/><path d="M12 17h.01"/></svg>
+      <span class="lb">Ajuda</span>
     </button>
   </div>
 </nav>
@@ -447,6 +486,7 @@ button.catline:active{background:var(--surface-2)}
 <div id="toast" role="status" aria-live="polite"></div>
 <script src="qrcode.js"></script>
 <script src="xlsx.js"></script>
+<script src="manual.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
