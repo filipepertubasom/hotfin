@@ -167,6 +167,7 @@ async function sync({ interactive = false } = {}) {
 
     const recv = Array.isArray(j.recs) ? j.recs : [];
     const n = mergeRecs(recv);
+    if (n) migrarProjetos();   /* a obra pode ter chegado agora de outro celular */
     const maxRecv = recv.reduce((m, r) => Math.max(m, r.updatedAt || 0), 0);
 
     CFG.lastSeq = j.seq || CFG.lastSeq;
@@ -232,6 +233,79 @@ function reservaInfo(ym) {
 }
 const reservaRestante = ym => reservaInfo(ym)?.restante || 0;
 
+/* ---------- projetos ---------- */
+/* Um projeto (obra, viagem, festa) tem um orçamento para cada mês. Esse orçamento
+   entra no orçamento do mês como a reserva: o que ainda não foi gasto fica separado
+   da sobra. Cada despesa amarrada ao projeto consome o mês em que cai (no cartão,
+   o mês em que a fatura vence; parcelado, cada parcela no seu mês). */
+const projs = () => all('proj').sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+const projAtivos = () => projs().filter(p => p.status !== 'encerrado');
+const projName = id => byId(id)?.name || '';
+function projUsado(pid, ym, excl = []) {
+  let s = 0;
+  for (const t of txs()) if (t.proj === pid && t.kind === 'out' && !excl.includes(t.id) && bm(t) === ym) s += t.cents;
+  return s;
+}
+function projMes(p, ym, excl) {
+  const orc = p.byYM?.[ym] || 0, usado = projUsado(p.id, ym, excl);
+  return { orc, usado, resta: Math.max(0, orc - usado), estouro: Math.max(0, usado - orc) };
+}
+const projRestante = ym => projAtivos().reduce((s, p) => s + projMes(p, ym).resta, 0);
+/* o projeto inteiro: o que foi gasto antes da Caderneta mais os lançamentos feitos nela */
+function projTotais(p) {
+  let pago = p.antesCents || 0, prev = 0;
+  for (const t of txs()) {
+    if (t.proj !== p.id || t.kind !== 'out' || t.projAntes) continue;
+    if (isDone(t)) pago += t.cents; else prev += t.cents;
+  }
+  return { pago, prev, gasto: pago + prev, orc: p.orcCents || 0 };
+}
+function projMeses(p) {
+  const s = new Set(Object.keys(p.byYM || {}));
+  for (const t of txs()) if (t.proj === p.id && t.kind === 'out') s.add(bm(t));
+  return [...s].sort();
+}
+/* o que falta de orçamento, por projeto e mês, se esta lista de lançamentos for
+   salva; excl são os ids que a lista substitui (edição) */
+function projFalta(lista, excl = []) {
+  const add = {};
+  for (const t of lista) {
+    if (!t.proj || t.kind !== 'out' || t.deleted) continue;
+    const k = t.proj + '|' + bm(t);
+    add[k] = (add[k] || 0) + t.cents;
+  }
+  const out = [];
+  for (const [k, v] of Object.entries(add)) {
+    const [pid, ym] = k.split('|');
+    const p = byId(pid); if (!p || p.deleted) continue;
+    const orc = p.byYM?.[ym] || 0, usado = projUsado(pid, ym, excl);
+    if (usado + v > orc) out.push({ pid, name: p.name, ym, orc, usado, add: v, precisa: usado + v });
+  }
+  return out.sort((a, b) => a.ym.localeCompare(b.ym));
+}
+/* A Obra veio da planilha como categoria com plano. Vira um projeto com o orçamento
+   de cada mês igual ao que já está lançado nele, para nenhum total mudar. Os
+   lançamentos importados já estão no "gasto antes" da guia obra. */
+function migrarProjetos() {
+  const novos = [];
+  for (const c of all('cat')) {
+    if (!c.proj) continue;
+    const id = 'proj-' + c.id;
+    if (DB.recs[id]) continue;
+    const ligados = txs().filter(t => t.cat === c.id && t.kind === 'out' && !t.proj);
+    const byYM = {};
+    for (const t of ligados) { const m = bm(t); byYM[m] = (byYM[m] || 0) + t.cents; }
+    for (const t of ligados) { t.proj = id; if (String(t.id).startsWith('imp-')) t.projAntes = true; }
+    novos.push({
+      id, t: 'proj', name: c.name, status: 'ativo', orcCents: c.proj.orcCents || 0,
+      antesCents: c.proj.baseCents || 0, note: c.proj.note || '', cat: c.id, planOk: false, byYM, deleted: false,
+      itens: (c.proj.items || []).map(i => ({ id: i.id || uid(), name: i.name, orcCents: i.orcCents || 0, antesCents: i.pagoCents || 0 }))
+    }, ...ligados);
+  }
+  if (novos.length) putMany(novos);
+  return novos.length;
+}
+
 /* ---------- fluxo + mensais (igual à linha 52 da planilha) ---------- */
 /* Saldo planejado acumulado: parte de um valor conhecido no fim de um mês e soma,
    mês a mês, o total orçado (receitas − despesas) menos o que resta da reserva. */
@@ -242,7 +316,7 @@ function fluxoMensais(ym) {
   if (!p || !p.anchorYM || ym <= p.anchorYM) return null;
   let s = p.anchorCents || 0;
   for (let m = shiftYM(p.anchorYM, 1); m <= ym; m = shiftYM(m, 1))
-    s += totals(txOfMonth(m)).netAll - reservaRestante(m);
+    s += totals(txOfMonth(m)).netAll - reservaRestante(m) - projRestante(m);
   return s;
 }
 /* totais do mês: gasto no cartão conta como despesa do mês (regime de competência
@@ -288,6 +362,7 @@ const fmtD = iso => `${pad2(dayOf(iso))}/${iso.slice(5, 7)}/${iso.slice(2, 4)}`;
 const faturaTexto = (a, iso, fat) => `cai na fatura que vence em ${fmtD(venceISO(a, fat || faturaYM(a, iso)))}`;
 const isoAdd = (iso, n) => { const d = parseISO(iso); d.setDate(d.getDate() + n); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; };
 const diasEntre = (a, b) => Math.round((parseISO(b) - parseISO(a)) / 86400000);
+const pctBar = (v, tot) => tot ? Math.min(100, Math.round(v / tot * 100)) : 0;
 
 /* quanto foi lançado na fatura; onlyDone ignora o que ainda é previsão */
 function faturaTotal(a, ym, onlyDone) {
@@ -318,7 +393,7 @@ function projetar(meses = HORIZONTE) {
   for (let k = 0; k < meses; k++) {
     const ym = shiftYM(base, k);
     let ent = 0, sai = 0, fat = 0;
-    const res = reservaRestante(ym);
+    const res = reservaRestante(ym), pr = projRestante(ym);
 
     for (const t of txs()) {
       if (isDone(t)) continue;
@@ -333,8 +408,8 @@ function projetar(meses = HORIZONTE) {
     }
 
     const ini = saldo;
-    saldo = ini + ent - sai - fat - res;
-    out.push({ ym, ini, ent, sai, fat, res, fim: saldo });
+    saldo = ini + ent - sai - fat - res - pr;
+    out.push({ ym, ini, ent, sai, fat, res, pr, fim: saldo });
   }
   return out;
 }
@@ -365,7 +440,10 @@ function go(tab) {
   window.scrollTo({ top: 0 });
   render();
 }
+let PEND = 0;   /* pendências de configuração, contadas a cada render */
 function render() {
+  try { PEND = pendencias().length; } catch (e) { console.error(e); PEND = 0; }
+  $('#gear').classList.toggle('dot-on', PEND > 0);
   ({ mes: renderMes, extrato: renderExtrato, projecao: renderProjecao,
      contas: renderContas, ajustes: renderAjustes }[state.tab])();
   $('#mlabel').textContent = ymLabel(state.ym).replace(/^./, c => c.toUpperCase());
@@ -399,7 +477,8 @@ function rowTx(x, comData) {
     .filter(Boolean).join(' · ');
   const pills = (x.parcOf ? `<span class="pill">${x.parcN}/${x.parcOf}</span>` : x.serie ? '<span class="pill">série</span>' : '')
     + (x.useParts && x.parts?.length ? `<span class="pill">${x.parts.length} itens</span>` : '')
-    + (x.res ? '<span class="pill">reserva</span>' : '');
+    + (x.res ? '<span class="pill">reserva</span>' : '')
+    + (x.proj && projName(x.proj) ? `<span class="pill">${esc(projName(x.proj))}</span>` : '');
   const pre = x.kind === 'in' ? '+' : (x.kind === 'out' || x.kind === 'pay') ? '−' : '';
   return `<div class="row${done ? '' : ' plan'}">
     <button class="mark ${done ? 'done ' + sign : ''}" data-toggle="${x.id}"
@@ -445,6 +524,15 @@ function openBaixa(t) {
   function salvar() {
     const c = toCentsBR($('#b-val').value);
     if (!c) return toast('Informe o valor.');
+    const date = $('#b-date').value || t.date;
+    /* despesa de projeto que ficou maior: precisa caber no orçamento do mês */
+    if (t.proj && t.kind === 'out') {
+      const falta = projFalta([{ ...t, cents: c, date }], [t.id]);
+      if (falta.length) return bloqueioProj(falta, () => aplicar(c, date), () => openBaixa(t));
+    }
+    aplicar(c, date);
+  }
+  function aplicar(c, date) {
     if (c !== prev) {
       if (!t.planCents) t.planCents = prev;
       t.cents = c;
@@ -452,7 +540,7 @@ function openBaixa(t) {
       if (t.useParts) { t.useParts = false; }
       t.mainCents = c;
     }
-    t.date = $('#b-date').value || t.date;
+    t.date = date;
     t.status = 'done';
     put(t); closeSheet(); render();
     toast(c !== prev ? `Baixado com ${money(c)}. Orçado ajustado.` : `Marcado como ${verbo}.`);
@@ -562,20 +650,20 @@ function renderMes() {
   const res = reservaInfo(state.ym);
   const orcIn = t.in + t.planIn, orcOut = t.out + t.planOut;
   const restante = res?.restante || 0;
-  const sobra = orcIn - orcOut - restante;
+  const projRest = projRestante(state.ym);
+  const sobra = orcIn - orcOut - restante - projRest;
   const fm = fluxoMensais(state.ym);
 
-  const pctBar = (v, tot) => tot ? Math.min(100, Math.round(v / tot * 100)) : 0;
   const resHTML = res ? `
     <div class="sect">
       <div class="sect-h"><h2>Outras despesas</h2><button class="link" id="res-edit">reserva ${bare(res.cents)}</button></div>
-      <div class="rows"><div class="catline">
+      <div class="rows"><button class="catline" id="res-open">
         <div class="h"><span class="nm">${res.estouro ? 'Estourou' : 'Ainda reservado'}</span>
           <span class="vv">${money(res.estouro ? -res.estouro : res.restante)}</span></div>
         <div class="track"><i style="width:${pctBar(res.gasto, res.cents)}%" class="${res.estouro ? 'over' : ''}"></i></div>
-        <div class="sub">gasto ${money(res.gasto)} de ${money(res.cents)}${res.abatido ? ` · ${money(res.abatido)} abatidos na planilha` : ''}${res.usado ? ` · ${money(res.usado)} em lançamentos` : ''}</div>
-      </div></div>
-      <p class="note">Toda despesa nova abate da reserva do mês em que cai (no cartão, o mês em que a fatura vence), a não ser que você marque "Não" no lançamento ou na categoria. A projeção desconta só o que ainda resta.</p>
+        <div class="sub">gasto ${money(res.gasto)} de ${money(res.cents)}${res.abatido ? ` · ${money(res.abatido)} abatidos na planilha` : ''}${res.usado ? ` · ${money(res.usado)} em lançamentos` : ''} · <b style="color:var(--accent)">ver extrato</b></div>
+      </button></div>
+      <p class="note">Toda despesa nova abate da reserva do mês em que cai (no cartão, o mês em que a fatura vence), a não ser que você marque "Não" no lançamento ou na categoria, ou que ela seja de um projeto. A projeção desconta só o que ainda resta.</p>
     </div>` : '';
 
   const cardHTML = cards().map(a => {
@@ -590,28 +678,34 @@ function renderMes() {
     return `<div class="row">
       <button class="mid" data-cardym="${a.id}" style="text-align:left;background:none">
         <span class="t1" style="display:block">${esc(a.name)}</span>
-        <span class="t2" style="display:block">orçado ${bare(orc)} · realizado ${bare(real)} · ${st}</span></button>
+        <span class="t2" style="display:block">vira dia ${a.closeDay || 28} · ${st}${a.closeOk ? '' : ' · dias a confirmar'}</span>
+        <span class="t2" style="display:block">orçado ${bare(orc)} · realizado ${bare(real)}</span></button>
       <span class="amt ${aberto > 0 ? 'o' : ''}">${bare(aberto > 0 ? aberto : orc)}</span>
       ${aberto > 0 ? `<button class="chip sm" data-pay="${a.id}" style="margin-left:6px">Pagar</button>` : ''}
     </div>`;
   }).join('');
 
-  const obra = all('cat').find(c => c.proj);
-  let obraHTML = '';
-  if (obra) {
-    const gasto = obraGasto(obra);
-    const orc = obra.proj.orcCents || 0;
-    obraHTML = `<div class="sect">
-      <div class="sect-h"><h2>${esc(obra.name)}</h2><button class="link" id="obra-open">detalhar</button></div>
-      <div class="rows"><div class="catline">
-        <div class="h"><span class="nm">${gasto > orc ? 'Acima do orçado' : 'Falta gastar'}</span><span class="vv">${money(orc - gasto)}</span></div>
-        <div class="track"><i style="width:${pctBar(gasto, orc)}%" class="${gasto > orc ? 'over' : ''}"></i></div>
-        <div class="sub">gasto ${money(gasto)} de ${money(orc)} orçados · ${pctBar(gasto, orc)}%</div>
-      </div></div></div>`;
-  }
+  /* projetos: cada um mostra o orçamento do mês e quanto já foi lançado nele */
+  const ps = projAtivos();
+  const projHTML = `<div class="sect">
+      <div class="sect-h"><h2>Projetos</h2><button class="link" id="proj-new">+ novo projeto</button></div>
+      <div class="rows">${ps.length ? ps.map(p => {
+        const m = projMes(p, state.ym), tt = projTotais(p);
+        return `<button class="catline" data-proj="${p.id}">
+          <div class="h"><span class="nm">${esc(p.name)}</span>
+            <span class="vv">${m.estouro ? `<b style="color:var(--out)">passou ${bare(m.estouro)}</b>` : `${bare(m.resta)} <span style="color:var(--muted)">resta</span>`}</span></div>
+          <div class="track"><i style="width:${pctBar(m.usado, m.orc)}%" class="${m.estouro ? 'over' : ''}"></i></div>
+          <div class="sub">${m.orc || m.usado ? `${ymShort(state.ym)}: lançado ${money(m.usado)} de ${money(m.orc)}` : `sem orçamento em ${ymShort(state.ym)}`}${tt.orc ? ` · projeto ${money(tt.gasto)} de ${money(tt.orc)}` : ''}</div>
+        </button>`;
+      }).join('') : `<button class="row" id="proj-new2">
+          <span class="mid"><span class="t1" style="display:block">Separe um orçamento para um objetivo</span>
+          <span class="t2" style="display:block">reforma, viagem, festa: um valor por mês, e cada gasto amarrado a ele</span></span>
+          <span class="amt" style="color:var(--accent)">criar</span></button>`}</div>
+    </div>`;
 
   $('#v-mes').innerHTML = `
     ${avisosHTML()}
+    ${PEND ? `<button class="pendbar" id="pend-open"><span><b>${PEND}</b> pendência${PEND > 1 ? 's' : ''} de configuração: o que falta ajustar para os números ficarem certos</span><span class="link">ver</span></button>` : ''}
     <div class="card hero">
       <div class="lbl">Realizado em ${ymLabel(state.ym)}</div>
       <div class="big num ${t.net < 0 ? 'neg' : 'pos'}">${money(t.net)}</div>
@@ -624,6 +718,7 @@ function renderMes() {
         <div><span>Receitas</span><span class="num">${bare(t.in)} <em>de ${bare(orcIn)}</em></span></div>
         <div><span>Despesas</span><span class="num">${bare(t.out)} <em>de ${bare(orcOut)}</em></span></div>
         ${res ? `<div><span>Reserva outras despesas</span><span class="num">${bare(restante)} <em>restante</em></span></div>` : ''}
+        ${projRest ? `<div><span>Projetos, a gastar no mês</span><span class="num">${bare(projRest)} <em>separado</em></span></div>` : ''}
         <div class="tot"><span>Sobra para guardar ou investir</span><span class="num ${sobra < 0 ? 'neg' : 'pos'}">${money(sobra)}</span></div>
         ${fm !== null ? `<div class="tot"><span>Fluxo + mensais (acumulado)</span><span class="num ${fm < 0 ? 'neg' : 'pos'}">${money(fm)}</span></div>` : ''}
       </div>
@@ -652,7 +747,7 @@ function renderMes() {
     </div>` : ''}
 
     ${resHTML}
-    ${obraHTML}
+    ${projHTML}
 
     <div class="sect">
       <div class="sect-h"><h2>Para onde foi</h2><span class="link">${catRows.length} categoria${catRows.length === 1 ? '' : 's'}</span></div>
@@ -675,7 +770,11 @@ function renderMes() {
   $('#res-edit')?.addEventListener('click', () => editReservaMes(state.ym));
   $('#v-mes').querySelectorAll('[data-ver]').forEach(b => b.onclick = () => { state.filtro = b.dataset.ver; state.selDay = 0; go('extrato'); });
   wireAvisos($('#v-mes'));
-  $('#obra-open')?.addEventListener('click', () => openObra(obra));
+  $('#res-open')?.addEventListener('click', () => openReserva(state.ym));
+  $('#pend-open')?.addEventListener('click', openPendencias);
+  $('#v-mes').querySelectorAll('[data-proj]').forEach(b => b.onclick = () => openProj(byId(b.dataset.proj)));
+  $('#proj-new')?.addEventListener('click', () => editProj(null));
+  $('#proj-new2')?.addEventListener('click', () => editProj(null));
   wireRows($('#v-mes'));
 }
 
@@ -690,28 +789,613 @@ function editReservaMes(ym) {
     });
 }
 
-/* O "já pago" da guia obra inclui as parcelas comprometidas e o que veio da planilha.
-   Por isso só somam os lançamentos de Obra criados depois, aqui na Caderneta. */
-const obraNovo = x => !String(x.id).startsWith('imp-');
-const obraGasto = c => (c.proj?.baseCents || 0) +
-  txs().filter(x => x.cat === c.id && x.kind === 'out' && isDone(x) && obraNovo(x)).reduce((s, x) => s + x.cents, 0);
+/* ========================= extrato da reserva ========================= */
+/* Tudo o que saiu da reserva de outras despesas no mês, com a classificação de
+   cada gasto e os totais por categoria, conta ou cartão e pessoa. */
+const catlineHTML = (nome, v, tot, sub) => `<div class="catline">
+  <div class="h"><span class="nm">${esc(nome)}</span><span class="vv">${money(v)}</span></div>
+  <div class="track"><i style="width:${pctBar(v, tot)}%"></i></div>
+  <div class="sub">${sub}</div></div>`;
+function diasHTML(lista) {
+  const g = {};
+  for (const x of lista) (g[x.date] ||= []).push(x);
+  return Object.entries(g).map(([d, arr]) => `<div class="daysep"><span>${dateLabel(d)}</span>
+    <span class="s">−${bare(arr.reduce((s, x) => s + x.cents, 0))}</span></div>
+    <div class="rows">${arr.map(rowTx).join('')}</div>`).join('');
+}
+function openReserva(ym) {
+  const info = reservaInfo(ym);
+  const lista = txs().filter(t => t.res && t.kind === 'out' && bm(t) === ym)
+    .sort((a, b) => b.date.localeCompare(a.date) || b.updatedAt - a.updatedAt);
+  const soma = lista.reduce((s, t) => s + t.cents, 0);
+  const pago = lista.filter(isDone).reduce((s, t) => s + t.cents, 0);
+  const agrupa = f => {
+    const m = {};
+    for (const t of lista) { const k = f(t); (m[k] ||= { v: 0, n: 0 }); m[k].v += t.cents; m[k].n++; }
+    return Object.entries(m).sort((a, b) => b[1].v - a[1].v);
+  };
+  const bloco = (titulo, pares) => pares.length ? `<div class="sect"><div class="sect-h"><h2>${titulo}</h2><span class="link">${pares.length}</span></div>
+    <div class="rows">${pares.map(([k, x]) => catlineHTML(k, x.v, soma,
+      `${pctBar(x.v, soma)}% do usado em lançamentos · ${x.n} lançamento${x.n > 1 ? 's' : ''}`)).join('')}</div></div>` : '';
+  const passou = info?.estouro || 0;
 
-function openObra(c) {
-  const p = c.proj || {};
-  const novos = txs().filter(x => x.cat === c.id && x.kind === 'out' && obraNovo(x)).sort((a, b) => b.date.localeCompare(a.date));
   openSheet({
-    title: c.name, left: 'Fechar',
+    title: `Reserva · ${ymShort(ym)}`, left: 'Fechar',
     html: `
-      <div class="sect-h"><h2>Orçamento</h2><span class="link">${money(p.orcCents || 0)}</span></div>
-      <div class="rows">${(p.items || []).map(i => `<div class="catline">
-        <div class="h"><span class="nm">${esc(i.name)}</span><span class="vv">${money(i.pagoCents)} <span style="color:var(--muted)">de ${money(i.orcCents)}</span></span></div>
-        <div class="track"><i style="width:${i.orcCents ? Math.min(100, Math.round(i.pagoCents / i.orcCents * 100)) : 0}%" class="${i.pagoCents > i.orcCents ? 'over' : ''}"></i></div></div>`).join('')}</div>
-      <p class="note">${esc(p.note || '')}: ${money(p.baseCents || 0)}.</p>
-      <div class="sect-h" style="margin-top:14px"><h2>Lançamentos na Caderneta</h2><span class="link">${novos.length}</span></div>
-      <div class="rows">${novos.length ? novos.map(rowTx).join('') : '<div class="empty"><div class="e2">Lance gastos da obra na categoria Obra.</div></div>'}</div>
-      <div style="height:10px"></div>`,
-    after: () => wireRows($('#sh-body'))
+      <div style="display:flex;justify-content:space-between;margin:0 0 9px">
+        <button class="chip sm" id="rx-prev">‹ ${ymShort(shiftYM(ym, -1))}</button>
+        <button class="chip sm" id="rx-next">${ymShort(shiftYM(ym, 1))} ›</button></div>
+      ${info ? `<div class="card" style="padding:12px 13px">
+        <div style="font-size:11px;color:var(--muted)">${passou ? 'Estourou' : 'Ainda reservado'} em ${ymLabel(ym)}</div>
+        <div class="num" style="font-size:26px;font-weight:600;letter-spacing:-.03em;${passou ? 'color:var(--out)' : ''}">${money(passou ? -passou : info.restante)}</div>
+        <div class="track"><i style="width:${pctBar(info.gasto, info.cents)}%" class="${passou ? 'over' : ''}"></i></div>
+        <div class="orc">
+          <div><span>Reservado no mês</span><span class="num">${bare(info.cents)}</span></div>
+          ${info.abatido ? `<div><span>Abatido na planilha</span><span class="num">−${bare(info.abatido)}</span></div>` : ''}
+          <div><span>Lançamentos pagos</span><span class="num">−${bare(pago)}</span></div>
+          <div><span>Lançamentos previstos</span><span class="num">−${bare(soma - pago)}</span></div>
+          <div class="tot"><span>${passou ? 'Passou do reservado' : 'Resta'}</span><span class="num ${passou ? 'neg' : 'pos'}">${money(passou ? -passou : info.restante)}</span></div>
+        </div></div>`
+      : `<div class="empty"><div class="e1">Sem reserva em ${ymLabel(ym)}</div><div class="e2">A reserva começa no mês definido em Ajustes.</div></div>`}
+      ${bloco('Por categoria', agrupa(t => catName(t.cat)))}
+      ${bloco('Por conta ou cartão', agrupa(t => acctName(t.acct)))}
+      ${bloco('Por pessoa', agrupa(t => t.who || 'sem pessoa'))}
+      <div class="sect"><div class="sect-h"><h2>Lançamentos que abateram</h2><span class="link">${lista.length} · ${money(soma)}</span></div>
+        ${lista.length ? diasHTML(lista) : '<div class="rows"><div class="empty"><div class="e2">Nenhum lançamento abateu da reserva neste mês.</div></div></div>'}</div>
+      <p class="note">No cartão, a data é a da compra e o gasto conta no mês em que a fatura vence.${info?.abatido ? ' "Abatido na planilha" é o que a planilha já descontava antes da Caderneta, sem o detalhe de cada gasto.' : ''} Toque num lançamento para corrigir a categoria, a pessoa ou se abate da reserva.</p>
+      ${info ? '<button class="btn ghost" id="rx-edit" style="margin-top:10px">Mudar a reserva deste mês</button>' : ''}
+      <div style="height:8px"></div>`,
+    after: () => {
+      $('#rx-prev').onclick = () => openReserva(shiftYM(ym, -1));
+      $('#rx-next').onclick = () => openReserva(shiftYM(ym, 1));
+      $('#rx-edit')?.addEventListener('click', () => editReservaMes(ym));
+      wireRows($('#sh-body'));
+    }
   });
+}
+
+/* ========================= projetos: telas ========================= */
+function openProjList() {
+  const ps = projs();
+  openSheet({
+    title: 'Projetos', left: 'Fechar', right: 'Novo', onRight: () => editProj(null),
+    html: `<div class="rows">${ps.length ? ps.map(p => `<button class="set-row" data-p="${p.id}">
+        <div><div class="k">${esc(p.name)}</div><div class="d">${p.status === 'encerrado' ? 'encerrado'
+          : `${ymShort(state.ym)}: resta ${money(projMes(p, state.ym).resta)}`}</div></div><span class="v">abrir</span></button>`).join('')
+      : '<div class="empty"><div class="e1">Nenhum projeto</div><div class="e2">Crie um para separar o orçamento de uma obra, viagem ou festa.</div></div>'}</div>
+      <button class="btn" id="pjl-new" style="margin-top:10px">Novo projeto</button><div style="height:8px"></div>`,
+    after: () => {
+      $('#sh-body').querySelectorAll('[data-p]').forEach(b => b.onclick = () => openProj(byId(b.dataset.p)));
+      $('#pjl-new').onclick = () => editProj(null);
+    }
+  });
+}
+
+function openProj(p0, anteriores = false) {
+  const p = byId(p0.id);
+  const ym = state.ym, m = projMes(p, ym), tt = projTotais(p);
+  const cur = ymOf(todayISO());
+  const todos = projMeses(p);
+  /* o que importa é daqui para frente; os meses que já passaram ficam atrás de um toque */
+  const meses = anteriores ? todos : todos.filter(mm => mm >= cur);
+  const ocultos = todos.length - meses.length;
+  const ligados = txs().filter(t => t.proj === p.id).sort((a, b) => b.date.localeCompare(a.date) || b.updatedAt - a.updatedAt);
+  const itens = (p.itens || []).map(i => {
+    const g = (i.antesCents || 0) + ligados.filter(t => t.projItem === i.id && t.kind === 'out' && !t.projAntes).reduce((s, t) => s + t.cents, 0);
+    return `<div class="catline">
+      <div class="h"><span class="nm">${esc(i.name)}</span><span class="vv">${money(g)} <span style="color:var(--muted)">de ${money(i.orcCents)}</span></span></div>
+      <div class="track"><i style="width:${pctBar(g, i.orcCents)}%" class="${g > i.orcCents ? 'over' : ''}"></i></div></div>`;
+  }).join('');
+
+  openSheet({
+    title: p.name, left: 'Fechar', right: 'Editar', onRight: () => editProj(p),
+    html: `
+      ${p.status === 'encerrado' ? '<p class="hint" style="text-align:center;margin:0 0 8px">Projeto encerrado: o orçamento não fica mais separado.</p>' : ''}
+      <div class="card" style="padding:12px 13px">
+        <div style="font-size:11px;color:var(--muted)">${ymLabel(ym)}</div>
+        <div class="num" style="font-size:26px;font-weight:600;letter-spacing:-.03em;${m.estouro ? 'color:var(--out)' : ''}">${m.estouro ? money(-m.estouro) : money(m.resta)}
+          <span style="font-size:12px;font-weight:500;color:var(--muted);letter-spacing:0">${m.estouro ? 'acima do orçado' : 'resta no mês'}</span></div>
+        <div class="track"><i style="width:${pctBar(m.usado, m.orc)}%" class="${m.estouro ? 'over' : ''}"></i></div>
+        <div class="orc">
+          <div><span>Orçado no mês</span><span class="num">${bare(m.orc)}</span></div>
+          <div><span>Lançado no mês</span><span class="num">${bare(m.usado)}</span></div>
+          <div class="tot"><span>Projeto inteiro</span><span class="num">${bare(tt.gasto)}${tt.orc ? ` <em>de ${bare(tt.orc)}</em>` : ''}</span></div>
+          ${tt.orc ? `<div><span>${tt.gasto > tt.orc ? 'Acima do total' : 'Falta do total'}</span><span class="num">${bare(Math.abs(tt.orc - tt.gasto))}</span></div>` : ''}
+          ${p.antesCents ? `<div><span>Inclui gasto antes da Caderneta</span><span class="num">${bare(p.antesCents)}</span></div>` : ''}
+        </div>
+      </div>
+      ${p.status === 'encerrado' ? '' : '<button class="btn" id="pj-lancar" style="margin-top:10px">Lançar despesa no projeto</button>'}
+
+      <div class="sect">
+        <div class="sect-h"><h2>Orçamento mês a mês</h2><button class="link" id="pj-plan">planejar</button></div>
+        ${ocultos ? `<button class="link" id="pj-ant" style="margin:0 2px 7px;font-size:11.5px;color:var(--accent);font-weight:600">mostrar ${ocultos} ${ocultos > 1 ? 'meses anteriores' : 'mês anterior'}</button>` : ''}
+        <div class="rows">${meses.length ? meses.map(mm => {
+          const x = projMes(p, mm);
+          return `<button class="catline" data-pm="${mm}">
+            <div class="h"><span class="nm">${ymShort(mm)}${mm === cur ? ' · este mês' : ''}</span>
+              <span class="vv">${bare(x.usado)} <span style="color:var(--muted)">de ${bare(x.orc)}</span></span></div>
+            <div class="track"><i style="width:${pctBar(x.usado, x.orc)}%" class="${x.estouro ? 'over' : ''}"></i></div>
+            <div class="sub">${x.estouro ? `<b style="color:var(--out)">passou ${money(x.estouro)}</b>` : `resta ${money(x.resta)}`}</div></button>`;
+        }).join('') : '<div class="empty"><div class="e2">Nenhum mês planejado. Toque em planejar.</div></div>'}</div>
+        <p class="note">O orçamento de cada mês já entra no orçamento do mês: o que ainda não foi lançado fica separado da sobra, como a reserva. Um lançamento só é aceito se houver orçamento no mês em que ele cai. Toque num mês para mudar o valor.</p>
+      </div>
+
+      ${itens ? `<div class="sect"><div class="sect-h"><h2>Itens do plano</h2><span class="link">${(p.itens || []).length}</span></div>
+        <div class="rows">${itens}</div></div>` : ''}
+
+      <div class="sect"><div class="sect-h"><h2>Lançamentos</h2><span class="link">${ligados.length}</span></div>
+        <div class="rows">${ligados.length ? ligados.slice(0, 60).map(rowTxD).join('') : '<div class="empty"><div class="e2">Nada lançado ainda.</div></div>'}</div></div>
+      ${p.note ? `<p class="note">${esc(p.note)}</p>` : ''}
+      <button class="btn ghost" id="pj-status" style="margin-top:12px">${p.status === 'encerrado' ? 'Reabrir projeto' : 'Encerrar projeto'}</button>
+      <div style="height:8px"></div>`,
+    after: () => {
+      $('#pj-lancar')?.addEventListener('click', () => openEntry(null, { proj: p.id }));
+      $('#pj-plan').onclick = () => planProj(p);
+      $('#pj-ant')?.addEventListener('click', () => openProj(p, true));
+      $('#sh-body').querySelectorAll('[data-pm]').forEach(b => b.onclick = () => {
+        const mm = b.dataset.pm, x = projMes(p, mm);
+        askText(`${p.name} · ${ymLabel(mm)}`, fmtCents(x.orc),
+          `Orçamento do projeto neste mês. Já lançado: ${money(x.usado)}.`, v => {
+            const c = toCentsBR(v);
+            if (c < x.usado) { toast(`Já há ${money(x.usado)} lançado em ${ymShort(mm)}.`); return openProj(p); }
+            const q = byId(p.id); q.byYM = { ...(q.byYM || {}), [mm]: c };
+            put(q); render(); openProj(q); toast('Orçamento do mês salvo.');
+          });
+      });
+      $('#pj-status').onclick = () => {
+        const q = byId(p.id); q.status = q.status === 'encerrado' ? 'ativo' : 'encerrado';
+        put(q); render(); openProj(q);
+        toast(q.status === 'encerrado' ? 'Projeto encerrado.' : 'Projeto reaberto.');
+      };
+      wireRows($('#sh-body'));
+    }
+  });
+}
+
+function editProj(p) {
+  const isNew = !p;
+  const d = p ? JSON.parse(JSON.stringify(byId(p.id))) : {
+    t: 'proj', name: '', status: 'ativo', orcCents: 0, antesCents: 0, note: '', itens: [], byYM: {}, planOk: false, deleted: false
+  };
+  const paint = () => openSheet({
+    title: isNew ? 'Novo projeto' : 'Editar projeto',
+    left: isNew ? 'Cancelar' : 'Voltar', onLeft: isNew ? closeSheet : () => openProj(p),
+    right: 'Salvar', onRight: save,
+    html: `
+      <div class="field"><label>Nome</label><input id="pj-name" value="${esc(d.name)}" placeholder="ex.: Obra, Viagem, Casamento"></div>
+      <div class="field"><label>Orçamento total (R$) <span style="font-weight:400;color:var(--faint)">(opcional)</span></label>
+        <input id="pj-orc" type="text" inputmode="decimal" value="${d.orcCents ? fmtCents(d.orcCents) : ''}" placeholder="quanto pretende gastar no total"></div>
+      <div class="field"><label>Já gasto antes da Caderneta (R$) <span style="font-weight:400;color:var(--faint)">(opcional)</span></label>
+        <input id="pj-antes" type="text" inputmode="decimal" value="${d.antesCents ? fmtCents(d.antesCents) : ''}" placeholder="0,00"></div>
+      <div class="field"><label>Itens do plano <span style="font-weight:400;color:var(--faint)">(opcional)</span></label>
+        <div class="parts" id="pj-itens">${(d.itens || []).map((i, k) => `<div class="part">
+          <input data-in="${k}" value="${esc(i.name)}" placeholder="ex.: material">
+          <input data-iv="${k}" inputmode="decimal" value="${i.orcCents ? fmtCents(i.orcCents) : ''}" placeholder="0,00">
+          <button data-ix="${k}" aria-label="Remover item">✕</button></div>`).join('')}</div>
+        <button class="chip sm" id="pj-additem" style="margin-top:6px">+ item</button>
+        <p class="note">Divida o projeto em partes (material, mão de obra) para ver quanto foi em cada uma. Ao lançar, você escolhe o item.</p></div>
+      <div class="field"><label>Observação</label><input id="pj-note" value="${esc(d.note || '')}" placeholder="opcional"></div>
+      <button class="btn" id="pj-save">${isNew ? 'Criar e planejar os meses' : 'Salvar'}</button>
+      ${isNew ? '' : '<button class="btn danger" id="pj-del">Excluir projeto</button>'}
+      <div style="height:8px"></div>`,
+    after: () => {
+      $('#pj-additem').onclick = () => { read(); d.itens = [...(d.itens || []), { id: uid(), name: '', orcCents: 0, antesCents: 0 }]; paint();
+        setTimeout(() => $(`[data-in="${d.itens.length - 1}"]`)?.focus(), 60); };
+      $('#pj-itens').querySelectorAll('[data-ix]').forEach(b => b.onclick = () => { read(); d.itens.splice(+b.dataset.ix, 1); paint(); });
+      $('#pj-save').onclick = save;
+      $('#pj-del')?.addEventListener('click', () => {
+        if (!confirm(`Excluir o projeto ${d.name}? Os lançamentos continuam, só deixam de estar amarrados a ele.`)) return;
+        const soltos = txs().filter(t => t.proj === d.id);
+        soltos.forEach(t => { delete t.proj; delete t.projItem; delete t.projAntes; });
+        if (soltos.length) putMany(soltos);
+        softDelete(d.id); closeSheet(); render(); toast('Projeto excluído.');
+      });
+      if (isNew) setTimeout(() => $('#pj-name')?.focus(), 120);
+    }
+  });
+  function read() {
+    d.name = $('#pj-name').value.trim();
+    d.orcCents = toCentsBR($('#pj-orc').value);
+    d.antesCents = toCentsBR($('#pj-antes').value);
+    d.note = $('#pj-note').value.trim();
+    (d.itens || []).forEach((i, k) => {
+      const n = $(`[data-in="${k}"]`), v = $(`[data-iv="${k}"]`);
+      if (n) i.name = n.value.trim();
+      if (v) i.orcCents = toCentsBR(v.value);
+    });
+  }
+  function save() {
+    read();
+    if (!d.name) return toast('Dê um nome para o projeto.');
+    d.itens = (d.itens || []).filter(i => i.name || i.orcCents);
+    const r = put(d);
+    render();
+    if (isNew) { toast('Projeto criado. Agora o orçamento de cada mês.'); planProj(r); }
+    else { openProj(r); toast('Projeto salvo.'); }
+  }
+  paint();
+}
+
+/* planejar: quanto vai para o projeto em cada mês */
+function planProj(p0, voltar) {
+  const p = byId(p0.id);
+  const cur = ymOf(todayISO());
+  const rows = {}, usado = {};
+  for (const m of projMeses(p)) { rows[m] = p.byYM?.[m] || 0; usado[m] = projUsado(p.id, m); }
+  let passados = false;
+  const back = () => (voltar ? voltar() : openProj(p));
+  const paint = () => {
+    const ms = Object.keys(rows).sort();
+    const vis = passados ? ms : ms.filter(m => m >= cur);
+    const ocultos = ms.length - vis.length;
+    const soma = ms.reduce((s, m) => s + (rows[m] || 0), 0);
+    /* parcelas importadas já estão no "gasto antes": não contam duas vezes */
+    const antesNoPlano = txs().filter(t => t.proj === p.id && t.kind === 'out' && t.projAntes).reduce((s, t) => s + t.cents, 0);
+    const plano = (p.antesCents || 0) + soma - antesNoPlano, dif = (p.orcCents || 0) - plano;
+    openSheet({
+      title: `Planejar · ${p.name}`, left: 'Voltar', onLeft: back, right: 'Salvar', onRight: save,
+      html: `
+        <p class="note" style="margin:0 2px 12px;font-size:12px">Quanto você pretende gastar no projeto em cada mês. Esse valor sai da sobra do mês, e o app só aceita lançamentos no projeto enquanto houver orçamento no mês em que eles caem.</p>
+        <div class="field"><label>Preencher vários meses de uma vez</label>
+          <div class="grid3">
+            <input type="month" id="pl-ini" value="${cur}" aria-label="Primeiro mês">
+            <input id="pl-val" type="text" inputmode="decimal" placeholder="valor/mês" aria-label="Valor por mês">
+            <input id="pl-n" type="number" inputmode="numeric" min="1" max="60" value="6" aria-label="Quantos meses"></div>
+          <p class="note" style="margin-top:4px">primeiro mês · valor por mês · quantos meses</p>
+          <button class="chip sm" id="pl-fill" style="margin-top:6px">Preencher</button></div>
+        <div class="field"><label>Mês a mês</label>
+          ${ocultos ? `<button class="link" id="pl-past" style="margin:0 2px 6px">mostrar ${ocultos} ${ocultos > 1 ? 'meses anteriores' : 'mês anterior'}</button>` : ''}
+          <div class="parts" id="pl-rows">${vis.map(m => `<div class="part pm2">
+            <span>${ymLabel(m)}${usado[m] ? `<em>lançado ${money(usado[m])}</em>` : ''}</span>
+            <input data-pv="${m}" inputmode="decimal" value="${rows[m] ? fmtCents(rows[m]) : ''}" placeholder="0,00" aria-label="Orçamento de ${ymShort(m)}">
+            <button data-px="${m}" ${usado[m] ? 'disabled style="opacity:.3"' : ''} aria-label="Tirar ${ymShort(m)}">✕</button></div>`).join('')
+            || '<p class="note">Nenhum mês ainda. Use "Preencher" ou "+ mês".</p>'}</div>
+          <button class="chip sm" id="pl-add" style="margin-top:6px">+ mês</button>
+          <p class="note">Soma de todos os meses: <b>${money(soma)}</b>.${p.orcCents ? ` ${p.antesCents ? 'Com o gasto antes da Caderneta, o' : 'O'} projeto fica em ${money(plano)} de ${money(p.orcCents)} do orçamento total${dif > 0 ? `: faltam ${money(dif)} para distribuir nos meses` : dif < 0 ? `: passa ${money(-dif)} do total` : ', certinho'}.` : ''}</p></div>
+        <button class="btn" id="pl-save">Salvar orçamento</button><div style="height:8px"></div>`,
+      after: () => {
+        $('#pl-fill').onclick = () => {
+          read();
+          const ini = $('#pl-ini').value, v = toCentsBR($('#pl-val').value), n = clamp(+$('#pl-n').value || 0, 1, 60);
+          if (!/^\d{4}-\d{2}$/.test(ini)) return toast('Escolha o primeiro mês.');
+          if (!v) return toast('Informe o valor por mês.');
+          for (let k = 0; k < n; k++) rows[shiftYM(ini, k)] = Math.max(v, usado[shiftYM(ini, k)] || 0);
+          if (ini < cur) passados = true;
+          paint();
+        };
+        $('#pl-add').onclick = () => {
+          read();
+          const ms = Object.keys(rows).sort();
+          const next = ms.length ? shiftYM(ms[ms.length - 1], 1) : cur;
+          rows[next] = 0; paint();
+          setTimeout(() => $(`[data-pv="${next}"]`)?.focus(), 60);
+        };
+        $('#pl-past')?.addEventListener('click', () => { read(); passados = true; paint(); });
+        $('#pl-rows').querySelectorAll('[data-px]').forEach(b => b.onclick = () => { read(); delete rows[b.dataset.px]; paint(); });
+        $('#pl-save').onclick = save;
+      }
+    });
+  };
+  function read() {
+    $('#sh-body').querySelectorAll('[data-pv]').forEach(i => { rows[i.dataset.pv] = toCentsBR(i.value); });
+  }
+  function save() {
+    read();
+    const abaixo = Object.keys(usado).sort().find(m => usado[m] > (rows[m] || 0));
+    if (abaixo) return toast(`Em ${ymShort(abaixo)} já há ${money(usado[abaixo])} lançado: o orçamento não pode ficar abaixo.`);
+    const q = byId(p.id);
+    q.byYM = Object.fromEntries(Object.entries(rows).filter(([m, v]) => v > 0 || usado[m]).sort());
+    q.planOk = true;
+    put(q); render(); toast('Orçamento do projeto salvo.');
+    back();
+  }
+  paint();
+}
+
+/* Sem orçamento no mês do projeto: mostra quanto falta e só salva depois de ajustar. */
+const bloqueioHTML = falta => `<div class="alerta warn" style="margin-top:4px">
+  <div class="ah">Sem orçamento no projeto</div>
+  <div>${esc(falta[0].name)} não tem saldo para isto ${falta.length > 1 ? 'nestes meses' : `em ${ymLabel(falta[0].ym)}`}. Para salvar, aumente o orçamento. O valor a mais sai da sobra do mês.</div>
+  ${falta.map((f, i) => `<div class="fx">
+    <span><b>${ymShort(f.ym)}</b> · orçado ${bare(f.orc)}, já lançado ${bare(f.usado)}, este ${bare(f.add)}</span>
+    <input data-fx="${i}" type="text" inputmode="decimal" value="${fmtCents(f.precisa)}" aria-label="Novo orçamento de ${ymShort(f.ym)}"></div>`).join('')}
+  <div class="note" style="margin:6px 0 0">Já vem com o mínimo necessário. Pode colocar mais.</div>
+</div>`;
+function aplicarAjuste(falta) {
+  const novos = falta.map((f, i) => ({ f, v: toCentsBR($(`[data-fx="${i}"]`)?.value) }));
+  const curto = novos.find(x => x.v < x.f.precisa);
+  if (curto) { toast(`${ymShort(curto.f.ym)} precisa de pelo menos ${money(curto.f.precisa)}.`); return false; }
+  const mud = {};
+  for (const { f, v } of novos) { const p = mud[f.pid] || byId(f.pid); p.byYM = { ...(p.byYM || {}), [f.ym]: v }; mud[f.pid] = p; }
+  putMany(Object.values(mud));
+  return true;
+}
+function bloqueioProj(falta, onOk, onBack) {
+  openSheet({
+    title: 'Orçamento do projeto', left: 'Voltar', onLeft: onBack,
+    html: `${bloqueioHTML(falta)}
+      <button class="btn" id="bq-ok" style="margin-top:12px">Aumentar o orçamento e salvar</button>
+      <button class="btn ghost" id="bq-back">Voltar e corrigir</button><div style="height:8px"></div>`,
+    after: () => {
+      $('#bq-ok').onclick = () => { if (aplicarAjuste(falta)) onOk(); };
+      $('#bq-back').onclick = onBack;
+    }
+  });
+}
+
+/* ========================= pendências ========================= */
+/* O que falta configurar para os números ficarem certos. Cada item pode ser
+   resolvido ou descartado; o descarte é sincronizado entre os celulares. */
+const PARC_RE = /(\d{1,3})\s*(?:de|\/)\s*(\d{1,3})\b/i;
+const GENERICAS = /^(compras do cart[aã]o|despesas avulsas|receitas avulsas|outros|outras|outras despesas|diversos)$/i;
+const stemNote = s => String(s || '').replace(PARC_RE, '').replace(/\s+/g, ' ').trim().toLowerCase();
+const hashKey = s => { let h = 5381; for (const ch of s) h = (h * 33 + ch.charCodeAt(0)) >>> 0; return h.toString(36) + s.length.toString(36); };
+const descartadas = () => new Set(all('pend').map(r => r.key));
+function descartar(keys) {
+  putMany([].concat(keys).map(key => ({ id: 'pend-' + hashKey(key), t: 'pend', key, at: now(), deleted: false })));
+}
+const periodo = l => { const a = bm(l[0]), b = bm(l[l.length - 1]); return a === b ? ymShort(a) : `${ymShort(a)} a ${ymShort(b)}`; };
+const nomeNota = t => (t.note || '').replace(PARC_RE, '').replace(/\s+/g, ' ').trim();
+
+/* Compras parceladas sem "parcela X de Y". A planilha repete o mesmo texto todo
+   mês, então a sugestão parte da última parcela lançada. */
+function gruposParcela() {
+  const g = {};
+  for (const t of txs()) {
+    if (t.kind !== 'out' || t.parcOf) continue;
+    const m = (t.note || '').match(PARC_RE);
+    const ok = m && +m[1] >= 1 && +m[1] <= +m[2];
+    if (!ok && !/parcelad/i.test(catName(t.cat))) continue;
+    const k = ['parc', stemNote(t.note), t.acct, t.cents, ok ? m[1] + '/' + m[2] : ''].join('|');
+    (g[k] ||= []).push(t);
+  }
+  const out = [];
+  for (const [k, l] of Object.entries(g)) {
+    l.sort((a, b) => bm(a).localeCompare(bm(b)) || a.date.localeCompare(b.date));
+    /* duas compras iguais no mesmo mês são duas séries */
+    const series = [];
+    for (const t of l) {
+      const s = series.find(s => !s.some(x => bm(x) === bm(t)));
+      s ? s.push(t) : series.push([t]);
+    }
+    series.forEach((s, i) => {
+      const m = (s[0].note || '').match(PARC_RE);
+      const ok = m && +m[1] >= 1 && +m[1] <= +m[2];
+      const span = ymDiff(bm(s[0]), bm(s[s.length - 1]));
+      let of = ok ? +m[2] : span + 1, n = of - span;
+      const suspeito = n < 1;
+      if (suspeito) n = +m[1];
+      out.push({ key: k + '#' + i, itens: s, n, of, span, texto: ok ? `${m[1]} de ${m[2]}` : '', suspeito });
+    });
+  }
+  return out.sort((a, b) => b.itens.length - a.itens.length);
+}
+/* sem categoria, ou numa categoria genérica que veio da planilha; agrupados pela observação */
+function gruposClassif() {
+  const g = {};
+  for (const t of txs()) {
+    if (t.kind !== 'out' && t.kind !== 'in') continue;
+    const c = byId(t.cat);
+    const sem = !t.cat || !c || c.deleted;
+    if (!sem && !GENERICAS.test(c.name.trim())) continue;
+    const k = ['cls', t.kind, sem ? '' : t.cat, stemNote(t.note)].join('|');
+    (g[k] ||= { key: k, sem, kind: t.kind, cat: sem ? '' : t.cat, itens: [] }).itens.push(t);
+  }
+  return Object.values(g).map(x => { x.itens.sort((a, b) => bm(a).localeCompare(bm(b))); return x; })
+    .sort((a, b) => (b.sem - a.sem) || b.itens.length - a.itens.length);
+}
+
+function pendencias() {
+  const fora = descartadas(), L = [];
+  const td = todayISO(), cur = ymOf(td);
+  const add = x => { if ((x.keys || [x.key]).some(k => !fora.has(k))) L.push(x); };
+  const usadas = new Set();
+  for (const t of txs()) { if (t.acct) usadas.add(t.acct); if (t.to) usadas.add(t.to); }
+
+  if (!CFG.scriptUrl) add({
+    key: 'sync', titulo: 'Sincronização desligada', acao: 'Configurar',
+    texto: 'Sem o endereço do script, o que você lança fica só neste aparelho.', run: () => { closeSheet(); go('ajustes'); }
+  });
+
+  for (const a of cards()) {
+    if (a.closeOk || !usadas.has(a.id)) continue;
+    add({
+      key: 'card:' + a.id, titulo: `${a.name}: confirme o dia que vira`, acao: 'Conferir cartão',
+      texto: `Está vira dia ${a.closeDay || 28} e paga dia ${a.dueDay || 5}, estimados na importação. Esses dias decidem em que fatura e em que mês do orçamento cai cada compra.`,
+      run: () => openAcct(a, openPendencias)
+    });
+  }
+
+  for (const p of projAtivos()) {
+    const futuros = Object.keys(p.byYM || {}).filter(m => m >= cur && p.byYM[m] > 0);
+    if (!p.planOk || !futuros.length) add({
+      key: `proj-plan:${p.id}:${p.planOk ? 'f' : 'p'}`, titulo: `${p.name}: defina o orçamento mês a mês`, acao: 'Planejar meses',
+      texto: p.planOk ? 'Não há orçamento para este mês nem para os próximos. Sem ele, o app não aceita despesas no projeto.'
+        : 'Veio preenchido com o que já estava lançado em cada mês. Coloque quanto pretende gastar em cada mês daqui para frente.',
+      run: () => planProj(p, openPendencias)
+    });
+    for (const m of projMeses(p)) {
+      const x = projMes(p, m);
+      if (x.estouro) add({
+        key: `proj-over:${p.id}:${m}:${x.usado}`, titulo: `${p.name} passou do orçamento em ${ymShort(m)}`, acao: 'Ajustar orçamento',
+        texto: `Lançado ${money(x.usado)} para ${money(x.orc)} orçados (mudou a data, o valor ou o cartão de algum lançamento).`,
+        run: () => planProj(p, openPendencias)
+      });
+    }
+  }
+
+  const pc = gruposParcela().filter(g => !fora.has(g.key));
+  if (pc.length) {
+    const n = pc.reduce((s, g) => s + g.itens.length, 0);
+    add({
+      keys: pc.map(g => g.key), n: pc.length, titulo: 'Parcelas sem número', acao: 'Numerar',
+      texto: `${n} lançamentos de ${pc.length} compras parceladas estão sem "parcela X de Y". A observação da planilha repete o mesmo número todo mês, então sugiro a numeração a partir da última parcela lançada.`,
+      run: () => listaParc()
+    });
+  }
+
+  const cls = gruposClassif().filter(g => !fora.has(g.key));
+  const sem = cls.filter(g => g.sem), gen = cls.filter(g => !g.sem);
+  const nIt = l => l.reduce((s, g) => s + g.itens.length, 0);
+  if (sem.length) add({
+    keys: sem.map(g => g.key), n: nIt(sem), titulo: 'Lançamentos sem categoria', acao: 'Classificar',
+    texto: 'Sem categoria eles não aparecem direito em "Para onde foi" nem nos limites.', run: () => listaClassif(true)
+  });
+  if (gen.length) {
+    const nomes = [...new Set(gen.map(g => catName(g.cat)))].slice(0, 3).join(', ');
+    add({
+      keys: gen.map(g => g.key), n: nIt(gen), titulo: 'Classificação genérica', acao: 'Revisar',
+      texto: `${nIt(gen)} lançamentos em ${nomes}, como vieram da planilha. Agrupei pela observação: escolha a categoria certa uma vez para o grupo todo.`,
+      run: () => listaClassif(false)
+    });
+  }
+
+  for (const a of accts()) {
+    if (usadas.has(a.id) || (a.kind !== 'cartao' && acctBalance(a.id))) continue;
+    add({
+      key: 'acct:' + a.id, titulo: `${a.name} sem uso`, acao: 'Remover',
+      texto: `Nenhum lançamento usa ${a.kind === 'cartao' ? 'este cartão' : 'esta conta'}. Se não existe mais, remova para sair das escolhas ao lançar.`,
+      run: () => { if (confirm(`Remover ${a.name}?`)) { softDelete(a.id); render(); openPendencias(); toast('Removido.'); } }
+    });
+  }
+
+  const velhos = txs().filter(t => !isDone(t) && t.kind !== 'pay' && !(isCard(t.acct) && (t.kind === 'out' || t.kind === 'in')) && t.date < isoAdd(td, -90));
+  if (velhos.length) add({
+    key: 'velhos:' + hashKey(velhos.map(t => t.id).sort().join(',')), n: velhos.length, titulo: 'Previstos esquecidos', acao: 'Ver',
+    texto: 'Lançamentos previstos de mais de 90 dias atrás que nunca foram baixados. Baixe o que aconteceu e exclua o que não vai acontecer.',
+    run: () => openSheet({ title: 'Previstos esquecidos', left: 'Voltar', onLeft: openPendencias,
+      html: `${diasHTML(velhos.sort((a, b) => b.date.localeCompare(a.date)))}<div style="height:8px"></div>`, after: () => wireRows($('#sh-body')) })
+  });
+
+  if (!reserva()) add({
+    key: 'res', titulo: 'Reserva de outras despesas desligada', acao: 'Ligar',
+    texto: 'Com ela, os gastos do dia a dia saem de um valor reservado por mês e a sobra fica certa.', run: () => { closeSheet(); go('ajustes'); }
+  });
+  return L;
+}
+
+function openPendencias() {
+  const L = pendencias();
+  const nFora = all('pend').length;
+  openSheet({
+    title: 'Pendências', left: 'Fechar',
+    html: `<p class="note" style="margin:0 2px 12px;font-size:12px">O que falta configurar para os números ficarem certos. Resolva, ou descarte o que não quiser ajustar.</p>
+      ${L.length ? L.map((x, i) => `<div class="pend">
+        <div class="ph">${esc(x.titulo)}${x.n ? `<span class="pill">${x.n}</span>` : ''}</div>
+        <div class="pt">${esc(x.texto)}</div>
+        <div class="pa"><button class="chip sm" data-pa="${i}">${esc(x.acao)}</button><button class="link" data-pd="${i}">Descartar</button></div>
+      </div>`).join('') : '<div class="empty"><div class="e1">Nada pendente</div><div class="e2">Tudo configurado.</div></div>'}
+      ${nFora ? `<button class="link" id="pend-volta" style="display:block;margin:12px auto 4px">${nFora} descartada${nFora > 1 ? 's' : ''} · mostrar de novo</button>` : ''}
+      <div style="height:10px"></div>`,
+    after: () => {
+      $('#sh-body').querySelectorAll('[data-pa]').forEach(b => b.onclick = () => L[+b.dataset.pa].run());
+      $('#sh-body').querySelectorAll('[data-pd]').forEach(b => b.onclick = () => {
+        const x = L[+b.dataset.pd]; descartar(x.keys || [x.key]); render(); openPendencias(); toast('Descartada.');
+      });
+      $('#pend-volta')?.addEventListener('click', () => { all('pend').forEach(r => softDelete(r.id)); render(); openPendencias(); });
+    }
+  });
+}
+
+function listaParc() {
+  const fora = descartadas();
+  const pc = gruposParcela().filter(g => !fora.has(g.key));
+  if (!pc.length) return openPendencias();
+  openSheet({
+    title: 'Parcelas sem número', left: 'Voltar', onLeft: openPendencias,
+    html: `<p class="note" style="margin:0 2px 10px;font-size:12px">Toque numa compra para conferir a numeração sugerida e aplicar.</p>
+      <div class="rows">${pc.map((g, i) => `<div class="row">
+        <button class="mid" data-g="${i}" style="text-align:left;background:none">
+          <span class="t1" style="display:block">${esc(nomeNota(g.itens[0]) || catName(g.itens[0].cat))}<span class="pill">${g.itens.length}×</span></span>
+          <span class="t2" style="display:block">${esc(acctName(g.itens[0].acct))} · ${bare(g.itens[0].cents)} · ${periodo(g.itens)} · ${g.suspeito ? 'conferir' : `${g.n}/${g.of} a ${g.n + g.span}/${g.of}`}</span></button>
+        <button class="chip sm" data-gx="${i}">Descartar</button></div>`).join('')}</div><div style="height:8px"></div>`,
+    after: () => {
+      $('#sh-body').querySelectorAll('[data-g]').forEach(b => b.onclick = () => definirParcelas(pc[+b.dataset.g]));
+      $('#sh-body').querySelectorAll('[data-gx]').forEach(b => b.onclick = () => { descartar(pc[+b.dataset.gx].key); render(); listaParc(); });
+    }
+  });
+}
+
+function definirParcelas(g) {
+  const s = g.itens, first = bm(s[0]), last = bm(s[s.length - 1]);
+  openSheet({
+    title: 'Numerar parcelas', left: 'Voltar', onLeft: listaParc,
+    html: `<p class="note" style="margin:0 2px 12px;font-size:12.5px"><b>${esc(nomeNota(s[0]) || catName(s[0].cat))}</b> · ${esc(acctName(s[0].acct))} · ${s.length} lançamento${s.length > 1 ? 's' : ''} de ${money(s[0].cents)} · ${periodo(s)}${g.texto ? `. A observação diz "${esc(g.texto)}" em todos os meses.` : '.'}${g.suspeito ? ' Há mais meses do que parcelas: talvez não seja parcelado.' : ''}</p>
+      <div class="field"><label>Em ${ymLabel(first)} era a parcela</label>
+        <div class="parc"><input id="pp-n" type="number" inputmode="numeric" min="1" value="${g.n}" aria-label="Parcela em ${ymShort(first)}">
+          <span>de</span><input id="pp-of" type="number" inputmode="numeric" min="1" value="${g.of}" aria-label="Total de parcelas"></div>
+        <p class="hint" id="pp-res"></p></div>
+      <button class="btn" id="pp-ok">Aplicar ${s.length > 1 ? `aos ${s.length}` : ''}</button>
+      <button class="btn ghost" id="pp-no">Não é parcelado</button>
+      <div class="sect"><div class="sect-h"><h2>Lançamentos</h2><span class="link">${s.length}</span></div>
+        <div class="rows">${s.map(rowTxD).join('')}</div></div><div style="height:8px"></div>`,
+    after: () => {
+      const span = ymDiff(first, last);
+      const calc = () => {
+        const n = Math.max(1, +$('#pp-n').value || 1), of = Math.max(1, +$('#pp-of').value || 1), ult = n + span;
+        $('#pp-res').textContent = ult > of
+          ? `Não fecha: em ${ymShort(last)} seria a ${ult}ª de ${of}. Aumente o total ou diminua a parcela.`
+          : `${ymShort(first)} = ${n}/${of} … ${ymShort(last)} = ${ult}/${of}${ult < of ? ` · depois faltam ${of - ult}, ainda não lançadas` : ' (a última)'}`;
+        return { n, of, ok: ult <= of };
+      };
+      $('#pp-n').oninput = calc; $('#pp-of').oninput = calc; calc();
+      $('#pp-ok').onclick = () => {
+        const { n, of, ok } = calc();
+        if (!ok) return toast('A numeração não fecha.');
+        const serie = s.find(t => t.serie)?.serie || uid();
+        s.forEach(t => { t.parcN = n + ymDiff(first, bm(t)); t.parcOf = of; t.serie = t.serie || serie; });
+        putMany(s); render(); toast(`${s.length} parcela${s.length > 1 ? 's' : ''} numerada${s.length > 1 ? 's' : ''}.`); listaParc();
+      };
+      $('#pp-no').onclick = () => { descartar(g.key); render(); listaParc(); };
+    }
+  });
+}
+
+function listaClassif(sem) {
+  const fora = descartadas();
+  const gs = gruposClassif().filter(g => !fora.has(g.key) && g.sem === sem);
+  if (!gs.length) return openPendencias();
+  openSheet({
+    title: sem ? 'Sem categoria' : 'Classificação genérica', left: 'Voltar', onLeft: openPendencias,
+    html: `<p class="note" style="margin:0 2px 10px;font-size:12px">Agrupados pela observação. Toque num grupo para escolher a categoria de todos de uma vez.</p>
+      <div class="rows">${gs.map((g, i) => `<div class="row">
+        <button class="mid" data-c="${i}" style="text-align:left;background:none">
+          <span class="t1" style="display:block">${esc(nomeNota(g.itens[0]) || '(sem observação)')}<span class="pill">${g.itens.length}×</span></span>
+          <span class="t2" style="display:block">${esc(g.sem ? 'sem categoria' : catName(g.cat))} · ${g.kind === 'in' ? 'entrada' : 'gasto'} · ${periodo(g.itens)} · ${money(g.itens.reduce((x, t) => x + t.cents, 0))}</span></button>
+        <button class="chip sm" data-cx="${i}">Descartar</button></div>`).join('')}</div><div style="height:8px"></div>`,
+    after: () => {
+      $('#sh-body').querySelectorAll('[data-c]').forEach(b => b.onclick = () => classificar(gs[+b.dataset.c], () => listaClassif(sem)));
+      $('#sh-body').querySelectorAll('[data-cx]').forEach(b => b.onclick = () => { descartar(gs[+b.dataset.cx].key); render(); listaClassif(sem); });
+    }
+  });
+}
+
+function classificar(g, voltar) {
+  let sel = '';
+  const paint = () => openSheet({
+    title: 'Classificar', left: 'Voltar', onLeft: voltar,
+    html: `<p class="note" style="margin:0 2px 12px;font-size:12.5px"><b>${esc(nomeNota(g.itens[0]) || '(sem observação)')}</b> · ${g.itens.length} lançamento${g.itens.length > 1 ? 's' : ''} · hoje em ${esc(g.sem ? 'sem categoria' : catName(g.cat))} · ${periodo(g.itens)}</p>
+      <div class="field"><label>Categoria certa</label>
+        <div class="chips wrap" id="cl-cats">${cats(g.kind).filter(c => c.id !== g.cat).map(c =>
+          `<button class="chip sm" data-k="${c.id}" aria-pressed="${sel === c.id}">${esc(c.name)}</button>`).join('')}
+          <button class="chip sm" id="cl-new">+ nova</button></div></div>
+      <button class="btn" id="cl-ok" ${sel ? '' : 'disabled style="opacity:.5"'}>Classificar ${g.itens.length > 1 ? `os ${g.itens.length}` : ''}${sel ? ' em ' + esc(catName(sel)) : ''}</button>
+      <div class="sect"><div class="sect-h"><h2>Lançamentos do grupo</h2></div>
+        <div class="rows">${g.itens.slice(0, 40).map(rowTxD).join('')}</div></div><div style="height:8px"></div>`,
+    after: () => {
+      $('#cl-cats').querySelectorAll('[data-k]').forEach(b => b.onclick = () => { sel = b.dataset.k; paint(); });
+      $('#cl-new').onclick = () => askText('Nova categoria', '', 'ex.: Farmácia', v => {
+        const n = v.trim(); if (!n) return paint();
+        sel = put({ t: 'cat', name: n, kind: g.kind, budgetCents: 0, deleted: false }).id; paint();
+      });
+      $('#cl-ok').onclick = () => {
+        if (!sel) return toast('Escolha a categoria.');
+        g.itens.forEach(t => { t.cat = sel; });
+        putMany(g.itens); render(); toast(`${g.itens.length} lançamento${g.itens.length > 1 ? 's' : ''} em ${catName(sel)}.`); voltar();
+      };
+    }
+  });
+  paint();
 }
 
 /* ========================= view: extrato ========================= */
@@ -724,7 +1408,8 @@ function renderExtrato() {
   if (state.q) {
     const q = state.q.toLowerCase();
     list = list.filter(x => (x.note || '').toLowerCase().includes(q)
-      || catName(x.cat).toLowerCase().includes(q) || acctName(x.acct).toLowerCase().includes(q));
+      || catName(x.cat).toLowerCase().includes(q) || acctName(x.acct).toLowerCase().includes(q)
+      || (x.proj && projName(x.proj).toLowerCase().includes(q)));
   }
 
   const groups = {};
@@ -777,7 +1462,7 @@ function renderProjecao() {
     <button class="pm${k === 0 ? ' now' : ''}" data-ym="${x.ym}">
       <span class="mn">${ymShort(x.ym)}</span>
       <span class="flow">
-        <span class="l1">+${bare(x.ent)} · −${bare(x.sai)}${x.fat ? ` · fatura ${bare(x.fat)}` : ''}${x.res ? ` · reserva ${bare(x.res)}` : ''}</span>
+        <span class="l1">+${bare(x.ent)} · −${bare(x.sai)}${x.fat ? ` · fatura ${bare(x.fat)}` : ''}${x.res ? ` · reserva ${bare(x.res)}` : ''}${x.pr ? ` · projetos ${bare(x.pr)}` : ''}</span>
         ${x.fm !== null ? `<span class="l1" style="display:block">fluxo + mensais ${bare(x.fm)}</span>` : ''}
       </span>
       <span class="sal ${x.fim < 0 ? 'neg' : ''}">${bare(x.fim)}</span>
@@ -797,7 +1482,7 @@ function renderProjecao() {
     <div class="sect">
       <div class="sect-h"><h2>Saldo esperado</h2><span class="link">fim de cada mês</span></div>
       <div class="rows proj">${rows}</div>
-      <p class="note">O número à direita parte do saldo real de hoje nas contas e aplica o que ainda está previsto. O "fluxo + mensais" é o da planilha: acumula o total orçado de cada mês menos a reserva que resta, a partir do ponto de partida em Ajustes.</p>
+      <p class="note">O número à direita parte do saldo real de hoje nas contas e aplica o que ainda está previsto. O "fluxo + mensais" é o da planilha: acumula o total orçado de cada mês menos a reserva e o orçamento de projetos que ainda restam, a partir do ponto de partida em Ajustes.</p>
     </div>`;
 
   $('#v-projecao').querySelectorAll('[data-ym]').forEach(b => b.onclick = () => {
@@ -816,8 +1501,9 @@ function renderContas() {
       const prev = tot - faturaTotal(a, comp, true);
       const pct = a.limitCents ? Math.min(100, Math.round(tot / a.limitCents * 100)) : 0;
       const sub = [
-        `orçado ${bare(tot)}`,
+        `vira dia ${a.closeDay || 28}`,
         `vence ${dayOf(venceISO(a, comp))}/${venceYM(a, comp).slice(5, 7)}`,
+        `orçado ${bare(tot)}`,
         pago ? `pago ${bare(pago)}` : null,
         prev ? `${bare(prev)} previsto` : null,
         a.limitCents ? `${pct}% do limite` : null
@@ -871,6 +1557,18 @@ function renderAjustes() {
 
   $('#v-ajustes').innerHTML = `
     <div class="sect" style="margin-top:6px">
+      <div class="sect-h"><h2>Organização</h2></div>
+      <div class="rows">
+        <button class="set-row" id="s-pend">
+          <div><div class="k">${PEND ? '<span class="dot err"></span>' : ''}Pendências</div><div class="d">o que falta configurar: dia que vira, parcelas, categorias</div></div>
+          <span class="v">${PEND || 'nenhuma'}</span></button>
+        <button class="set-row" id="s-proj">
+          <div><div class="k">Projetos</div><div class="d">obra, viagem, festa: orçamento separado mês a mês</div></div>
+          <span class="v">${projAtivos().length || 'criar'}</span></button>
+      </div>
+    </div>
+
+    <div class="sect">
       <div class="sect-h"><h2>Aparência</h2></div>
       <div class="rows"><button class="set-row" id="s-theme">
         <div><div class="k">Tema</div><div class="d">automático segue o celular</div></div>
@@ -957,6 +1655,8 @@ function renderAjustes() {
       <p class="note">Apagar aqui não apaga do servidor: na próxima sincronização os dados voltam.</p>
     </div>`;
 
+  $('#s-pend').onclick = openPendencias;
+  $('#s-proj').onclick = openProjList;
   $('#s-theme').onclick = () => {
     CFG.theme = { auto: 'light', light: 'dark', dark: 'auto' }[CFG.theme];
     saveCfg(); applyTheme(); renderAjustes();
@@ -1040,7 +1740,8 @@ function askText(title, value, hint, onSave) {
     title, right: 'Salvar',
     html: `<div class="field"><input id="ask" value="${esc(value)}" autocomplete="off" autocapitalize="off">
       <p class="note">${esc(hint)}</p></div><div style="height:6px"></div>`,
-    onRight: () => { onSave($('#ask').value); closeSheet(); },
+    /* fecha antes: o onSave pode abrir outra tela, que não deve ser fechada junto */
+    onRight: () => { const v = $('#ask').value; closeSheet(); onSave(v); },
     after: () => setTimeout(() => $('#ask').focus(), 120)
   });
 }
@@ -1059,17 +1760,23 @@ function askChoice(title, msg, opts) {
 /* ========================= lançar / editar ========================= */
 let draft = null, draftRepeat = 1, draftMode = 'one', draftParc = { n: 1, of: 2 };
 
-function openEntry(existing) {
+function openEntry(existing, preset = {}) {
   draftRepeat = 1; draftMode = 'one'; draftParc = { n: 1, of: 2 };
   draft = existing ? { ...existing } : {
     id: null, t: 'tx', kind: 'out', cents: 0, date: todayISO(), status: 'plan',
     cat: cats('out')[0]?.id || '', acct: banks()[0]?.id || accts()[0]?.id || '',
-    to: '', who: CFG.who, note: '', serie: '', deleted: false, parts: [], useParts: false, res: false
+    to: '', who: CFG.who, note: '', serie: '', deleted: false, parts: [], useParts: false, res: false, proj: ''
   };
   if (existing) draft.parts = (existing.parts || []).map(p => ({ ...p }));
   if (!existing) {
     /* toda despesa nova abate da reserva, a não ser que a categoria diga que não */
     draft.res = resPadrao(draft.cat);
+    /* lançar de dentro de um projeto: já vem amarrado, com a categoria do projeto */
+    const pj = preset.proj && byId(preset.proj);
+    if (pj) {
+      draft.proj = pj.id; draft.res = false;
+      if (pj.cat && byId(pj.cat) && !byId(pj.cat).deleted) draft.cat = pj.cat;
+    }
     if (state.selDay) draft.date = dateIn(state.ym, state.selDay);
     else if (ymOf(todayISO()) !== state.ym) draft.date = dateIn(state.ym, 1);
     /* no mês corrente o normal é lançar o que já aconteceu */
@@ -1140,7 +1847,19 @@ function stepDetails(isEdit) {
   const catList = cats(draft.kind === 'in' ? 'in' : 'out');
   const done = isDone(draft);
   const cardWarn = !isX && isCard(draft.acct) && draft.kind === 'out';
-  const temRes = !!reserva() && draft.kind === 'out';
+  const temRes = !!reserva() && draft.kind === 'out' && !draft.proj;
+  /* projetos: os ativos e, na edição, o do lançamento mesmo que encerrado */
+  const pjList = draft.kind === 'out' ? projs().filter(p => p.status !== 'encerrado' || p.id === draft.proj) : [];
+  const pj = draft.kind === 'out' && draft.proj ? byId(draft.proj) : null;
+  let pjHint = '';
+  if (pj) {
+    const m = bm(draft), x = projMes(pj, m, draft.id ? [draft.id] : []);
+    const sobra = x.orc - x.usado - draft.cents;
+    pjHint = sobra >= 0
+      ? `${esc(pj.name)} em ${ymShort(m)}: resta ${money(x.orc - x.usado)} de ${money(x.orc)}; depois deste, ${money(sobra)}.`
+      : `<span style="color:var(--out)">${esc(pj.name)} em ${ymShort(m)}: só restam ${money(Math.max(0, x.orc - x.usado))}. Faltam ${money(-sobra)}: ao salvar, o app pede para aumentar o orçamento do mês.</span>`;
+    if (!draft.id && draftMode !== 'one') pjHint += ' Cada parcela ou repetição consome o mês em que cai.';
+  }
   const parts = draft.parts || [];
   const soma = parts.reduce((s, p) => s + (p.cents || 0), 0);
   const principal = draft.useParts ? (draft.mainCents ?? draft.cents) : draft.cents;
@@ -1149,7 +1868,7 @@ function stepDetails(isEdit) {
     title: isEdit ? 'Editar' : 'Detalhes',
     left: isEdit ? 'Fechar' : 'Voltar',
     onLeft: isEdit ? closeSheet : stepAmount,
-    right: 'Salvar', onRight: saveDraft,
+    right: isEdit ? 'Salvar' : 'Revisar', onRight: saveDraft,
     html: `
       <button id="amt-edit" style="display:block;width:100%;text-align:center;padding:2px 0 12px">
         <span class="num" style="font-size:12px;color:var(--muted)">R$</span>
@@ -1193,6 +1912,13 @@ function stepDetails(isEdit) {
       `<button class="chip sm" data-acct="${a.id}" aria-pressed="${draft.acct === a.id}">${esc(a.name)}</button>`).join('')}</div>
         ${cardWarn ? '<p class="note">Compra no cartão não mexe no saldo da conta. Ela entra na fatura, e a conta só cai quando você pagar a fatura em Contas.</p>' : ''}</div>
 
+      ${pjList.length ? `<div class="field"><label>Projeto</label>
+        <div class="chips" id="projchips"><button class="chip sm" data-pj="" aria-pressed="${!draft.proj}">Nenhum</button>${pjList.map(p =>
+          `<button class="chip sm" data-pj="${p.id}" aria-pressed="${draft.proj === p.id}">${esc(p.name)}</button>`).join('')}</div>
+        ${pj && pj.itens?.length ? `<div class="chips" id="pitchips">${[{ id: '', name: 'Sem item' }, ...pj.itens].map(i =>
+          `<button class="chip sm" data-pit="${i.id}" aria-pressed="${(draft.projItem || '') === i.id}">${esc(i.name)}</button>`).join('')}</div>` : ''}
+        ${pj ? `<p class="hint">${pjHint}</p><p class="note">Despesa de projeto sai do orçamento do projeto, não da reserva de outras despesas.</p>` : ''}</div>` : ''}
+
       ${temRes ? `<div class="field"><label>Abate das outras despesas</label>
         <div class="seg" id="resseg">
           <button data-r="0" aria-pressed="${!draft.res}">Não</button>
@@ -1224,8 +1950,7 @@ function stepDetails(isEdit) {
           <p class="note">O valor é o de cada ${draft.kind === 'in' ? 'recebimento' : 'parcela'}, e a data é a da parcela atual. As próximas caem uma por mês.</p>` : ''}
       </div>`}
 
-      <button class="btn" id="save">${isEdit ? 'Salvar' : draftMode === 'rep' ? `Criar ${draftRepeat} lançamentos`
-        : draftMode === 'parc' ? 'Criar parcelas' : 'Salvar lançamento'}</button>
+      <button class="btn" id="save">${isEdit ? 'Salvar' : 'Revisar antes de salvar'}</button>
       ${draft.id ? '<button class="btn danger" id="del">Excluir</button>' : ''}
       <div style="height:8px"></div>`,
     after: () => {
@@ -1235,11 +1960,24 @@ function stepDetails(isEdit) {
       });
       $('#catchips')?.querySelectorAll('[data-cat]').forEach(b => b.onclick = () => {
         draft.cat = b.dataset.cat;
-        if (!isEdit) draft.res = resPadrao(draft.cat);
+        if (!isEdit) draft.res = draft.proj ? false : resPadrao(draft.cat);
         readFields(); stepDetails(isEdit);
       });
       $('#resseg')?.querySelectorAll('[data-r]').forEach(b => b.onclick = () => {
         draft.res = b.dataset.r === '1'; readFields(); stepDetails(isEdit);
+      });
+      $('#projchips')?.querySelectorAll('[data-pj]').forEach(b => b.onclick = () => {
+        readFields();
+        const id = b.dataset.pj, p = id && byId(id);
+        draft.proj = id; draft.projItem = '';
+        if (p) {
+          draft.res = false;
+          if (!isEdit && p.cat && byId(p.cat) && !byId(p.cat).deleted) draft.cat = p.cat;
+        } else if (!isEdit) draft.res = resPadrao(draft.cat);
+        stepDetails(isEdit);
+      });
+      $('#pitchips')?.querySelectorAll('[data-pit]').forEach(b => b.onclick = () => {
+        draft.projItem = b.dataset.pit; readFields(); stepDetails(isEdit);
       });
       $('#addpart')?.addEventListener('click', () => {
         readFields();
@@ -1332,57 +2070,118 @@ function stepDetails(isEdit) {
       const old = byId(draft.id);
       if (old && (old.date !== draft.date || old.acct !== draft.acct)) delete draft.fatYM;
     }
+    /* projeto só vale para despesa, e despesa de projeto não abate da reserva */
+    if (draft.kind !== 'out') { delete draft.proj; delete draft.projItem; }
+    if (draft.proj) draft.res = false;
 
-    if (!draft.id && draftMode === 'parc') {
-      const { n, of, datas } = parcPlano(draft, draftParc);
-      const serie = uid();
-      const cartao = isCard(draft.acct);
-      const lote = datas.map((date, k) => ({
-        ...draft, id: null, serie, date, parcN: n + k, parcOf: of,
-        parts: (draft.parts || []).map(p => ({ ...p, id: uid() })),
-        /* no cartão a compra já aconteceu: as parcelas seguintes só caem nas próximas faturas */
-        status: k === 0 || cartao ? draft.status : 'plan'
-      }));
-      putMany(lote); closeSheet(); render();
-      return toast(`${lote.length} parcela${lote.length > 1 ? 's' : ''} criada${lote.length > 1 ? 's' : ''}; a última em ${fmtD(datas[datas.length - 1])}.`);
-    }
+    /* lançamento novo: mostra o resumo e só salva depois de confirmar */
+    if (!draft.id) return revisar(montarLote());
 
-    if (!draft.id && draftMode === 'rep' && draftRepeat > 1) {
-      const serie = uid();
-      const dia = dayOf(draft.date), base = ymOf(draft.date);
-      const lote = [];
-      for (let k = 0; k < draftRepeat; k++) {
-        lote.push({
-          ...draft, id: null, serie,
-          date: dateIn(shiftYM(base, k), dia),
-          status: k === 0 ? draft.status : 'plan'
-        });
-      }
-      putMany(lote); closeSheet(); render();
-      return toast(`${draftRepeat} lançamentos criados.`);
-    }
-
-    if (draft.id && draft.serie) {
+    const soEste = () => {
+      const falta = projFalta([draft], [draft.id]);
+      if (falta.length) return bloqueioProj(falta, () => { put(draft); closeSheet(); render(); toast('Salvo.'); }, () => stepDetails(true));
+      put(draft); closeSheet(); render(); toast('Salvo.');
+    };
+    if (draft.serie) {
       const irmaos = txs().filter(x => x.serie === draft.serie && x.date > draft.date);
       if (irmaos.length) {
         return askChoice('Série', `Este lançamento se repete. Há ${irmaos.length} depois dele.`, [
-          { label: 'Alterar só este', run: () => { put(draft); closeSheet(); render(); toast('Salvo.'); } },
+          { label: 'Alterar só este', run: soEste },
           {
-            label: `Alterar este e os ${irmaos.length} próximos`, run: () => {
-              put(draft);
-              irmaos.forEach(x => {
-                x.cents = draft.cents; x.cat = draft.cat; x.acct = draft.acct;
-                x.who = draft.who; x.note = draft.note; x.kind = draft.kind; x.res = draft.res;
-                x.parts = (draft.parts || []).map(p => ({ ...p, id: uid() }));
-                x.useParts = draft.useParts; x.mainCents = draft.mainCents;
-              });
-              putMany(irmaos); closeSheet(); render(); toast(`${irmaos.length + 1} lançamentos atualizados.`);
+            label: irmaos.length === 1 ? 'Alterar este e o próximo' : `Alterar este e os ${irmaos.length} próximos`, run: () => {
+              const novos = irmaos.map(x => ({
+                ...x, cents: draft.cents, cat: draft.cat, acct: draft.acct, who: draft.who, note: draft.note,
+                kind: draft.kind, res: draft.res, proj: draft.proj || '', projItem: draft.projItem || '',
+                parts: (draft.parts || []).map(p => ({ ...p, id: uid() })), useParts: draft.useParts, mainCents: draft.mainCents
+              }));
+              const grava = () => { putMany([draft, ...novos]); closeSheet(); render(); toast(`${novos.length + 1} lançamentos atualizados.`); };
+              const falta = projFalta([draft, ...novos], [draft.id, ...irmaos.map(x => x.id)]);
+              if (falta.length) return bloqueioProj(falta, grava, () => stepDetails(true));
+              grava();
             }
           }
         ]);
       }
     }
-    put(draft); closeSheet(); render(); toast('Salvo.');
+    soEste();
+  }
+
+  /* os lançamentos que o rascunho cria: um, uma série mensal ou as parcelas */
+  function montarLote() {
+    const copia = extra => ({ ...draft, id: null, parts: (draft.parts || []).map(p => ({ ...p, id: uid() })), ...extra });
+    if (draftMode === 'parc') {
+      const { n, of, datas } = parcPlano(draft, draftParc);
+      const serie = uid(), cartao = isCard(draft.acct);
+      /* no cartão a compra já aconteceu: as parcelas seguintes só caem nas próximas faturas */
+      return datas.map((date, k) => copia({ serie, date, parcN: n + k, parcOf: of, status: k === 0 || cartao ? draft.status : 'plan' }));
+    }
+    if (draftMode === 'rep' && draftRepeat > 1) {
+      const serie = uid(), dia = dayOf(draft.date), base = ymOf(draft.date);
+      return Array.from({ length: draftRepeat }, (_, k) => copia({ serie, date: dateIn(shiftYM(base, k), dia), status: k === 0 ? draft.status : 'plan' }));
+    }
+    return [copia({})];
+  }
+
+  /* Resumo do que vai ser salvo: valor, datas, onde cai, o que abate. Se o projeto
+     não tiver orçamento no mês, só salva depois de aumentar o orçamento. */
+  function revisar(lote) {
+    const d = lote[0], n = lote.length, ult = lote[n - 1];
+    const out = d.kind === 'out', isX = d.kind === 'xfer', card = !isX && isCard(d.acct);
+    const total = lote.reduce((s, t) => s + t.cents, 0);
+    const falta = projFalta(lote);
+    const porMes = f => { const m = {}; lote.filter(f).forEach(t => { const k = bm(t); m[k] = (m[k] || 0) + t.cents; }); return Object.entries(m).sort(); };
+    const L = [];
+    L.push(['Tipo', { out: 'Despesa', in: 'Receita', xfer: 'Transferência' }[d.kind] + (n > 1 ? (draftMode === 'parc' ? ', parcelada' : ', todo mês') : '')]);
+    L.push(['Data', `${fmtD(d.date)}${d.date === todayISO() ? ' (hoje)' : ''} · ${DIAS[parseISO(d.date).getDay()]}`]);
+    L.push(['Situação', isDone(d) ? (d.kind === 'in' ? 'Recebido' : isX ? 'Feito' : 'Pago') : 'Previsto']);
+    if (!isX) L.push(['Categoria', esc(catName(d.cat)) + (GENERICAS.test(catName(d.cat)) ? ' <em>genérica</em>' : '')]);
+    L.push([isX ? 'Sai de' : card ? 'Cartão' : 'Conta', esc(acctName(d.acct))]);
+    if (isX) L.push(['Entra em', esc(acctName(d.to))]);
+    if (card) L.push(['Fatura', faturaTexto(byId(d.acct), d.date)]);
+    if (!isX) L.push(['Mês do orçamento', ymLabel(bm(d)) + (n > 1 && bm(ult) !== bm(d) ? ` até ${ymShort(bm(ult))}` : '')]);
+    if (n > 1) L.push([draftMode === 'parc' ? 'Parcelas' : 'Repetição', draftMode === 'parc' ? esc(parcResumo(draft, draftParc))
+      : `${n} lançamentos, um por mês, até ${fmtD(ult.date)} · total ${money(total)}`]);
+    if (out && !d.proj && reserva()) {
+      if (!d.res) L.push(['Reserva', 'não abate da reserva']);
+      else {
+        const ms = porMes(t => t.res);
+        const [m, v] = ms[0], info = reservaInfo(m);
+        const depois = info ? info.cents - info.gasto - v : 0;
+        const txt = !info ? `sem reserva em ${ymShort(m)}`
+          : depois >= 0 ? `abate de ${ymShort(m)}: resta ${bare(info.restante)} → ${bare(depois)}`
+            : `<em>${ymShort(m)} estoura em ${money(-depois)}</em>`;
+        L.push(['Reserva', txt + (ms.length > 1 ? ` · e mais ${ms.length - 1} meses` : '')]);
+      }
+    }
+    if (d.proj) {
+      const p = byId(d.proj), item = (p.itens || []).find(i => i.id === d.projItem);
+      const ms = porMes(t => t.proj);
+      L.push(['Projeto', esc(p.name) + (item ? ` · ${esc(item.name)}` : '') + '<br>' + ms.slice(0, 4).map(([m, v]) => {
+        const x = projMes(p, m), dep = x.orc - x.usado - v;
+        return dep >= 0 ? `${ymShort(m)}: resta ${bare(x.orc - x.usado)} → ${bare(dep)}` : `<em>${ymShort(m)}: faltam ${bare(-dep)}</em>`;
+      }).join('<br>') + (ms.length > 4 ? `<br>e mais ${ms.length - 4} meses` : '')]);
+    }
+    if (d.useParts && d.parts?.length) L.push(['Composição', d.parts.map(p => `${esc(p.note || 'item')} ${bare(p.cents)}`).join(', ')]);
+    L.push(['Quem', esc(d.who || '—')]);
+    if (d.note) L.push(['Observação', esc(d.note)]);
+
+    const confirmar = () => {
+      if (falta.length && !aplicarAjuste(falta)) return;
+      putMany(lote); closeSheet(); render();
+      toast(n === 1 ? 'Salvo.' : draftMode === 'parc' ? `${n} parcelas criadas; a última em ${fmtD(ult.date)}.` : `${n} lançamentos criados.`);
+    };
+    openSheet({
+      title: 'Confira antes de salvar', left: 'Voltar', onLeft: () => stepDetails(false),
+      right: falta.length ? '' : 'Salvar', onRight: confirmar,
+      html: `
+        <div class="rev-amt ${d.kind === 'in' ? 'i' : out ? 'o' : ''}">${n > 1 ? `${n} × ` : ''}${money(d.cents)}</div>
+        ${n > 1 ? `<div class="rev-sub">total ${money(total)}</div>` : ''}
+        <div class="kv">${L.map(([k, v]) => `<div><span>${k}</span><span>${v}</span></div>`).join('')}</div>
+        ${falta.length ? bloqueioHTML(falta) : ''}
+        <button class="btn" id="rv-ok" style="margin-top:12px">${falta.length ? 'Aumentar o orçamento e salvar' : 'Confirmar e salvar'}</button>
+        <button class="btn ghost" id="rv-back">Voltar e corrigir</button><div style="height:8px"></div>`,
+      after: () => { $('#rv-ok').onclick = confirmar; $('#rv-back').onclick = () => stepDetails(false); }
+    });
   }
 
   function delDraft() {
@@ -1391,7 +2190,7 @@ function stepDetails(isEdit) {
       return askChoice('Excluir da série', `Há ${irmaos.length} lançamentos depois deste.`, [
         { label: 'Excluir só este', run: () => { softDelete(draft.id); closeSheet(); render(); toast('Excluído.'); } },
         {
-          label: `Excluir este e os ${irmaos.length} próximos`, run: () => {
+          label: irmaos.length === 1 ? 'Excluir este e o próximo' : `Excluir este e os ${irmaos.length} próximos`, run: () => {
             softDelete(draft.id); irmaos.forEach(x => softDelete(x.id));
             closeSheet(); render(); toast(`${irmaos.length + 1} excluídos.`);
           }
@@ -1447,7 +2246,7 @@ function openPay(card, ym) {
 }
 
 /* ========================= contas ========================= */
-function openAcct(a) {
+function openAcct(a, voltar) {
   const isNew = !a;
   const d = a ? { ...a } : {
     t: 'acct', name: '', kind: 'conta', openCents: 0, closeDay: 28, dueDay: 5,
@@ -1457,6 +2256,7 @@ function openAcct(a) {
 
   openSheet({
     title: isNew ? 'Nova conta' : 'Editar conta', right: 'Salvar', onRight: save,
+    ...(voltar ? { left: 'Voltar', onLeft: voltar } : {}),
     html: `
       <div class="seg" id="aseg">
         <button data-k="conta" aria-pressed="${d.kind === 'conta'}">Conta</button>
@@ -1511,8 +2311,10 @@ function openAcct(a) {
       d.closeDay = clamp(+$('#a-close').value || 28, 1, 31);
       d.dueDay = clamp(+$('#a-due').value || 5, 1, 31);
       d.limitCents = toCents($('#a-limit').value);
+      d.closeOk = true;   /* conferido por quem usa o cartão: sai das pendências */
     } else d.openCents = toCents($('#a-open').value);
-    put(d); closeSheet(); render(); toast('Conta salva.');
+    put(d); render(); toast(d.kind === 'cartao' ? 'Cartão salvo. Os dias valem para todas as compras sem fatura fixada.' : 'Conta salva.');
+    voltar ? voltar() : closeSheet();
   }
 }
 
@@ -1601,17 +2403,25 @@ function planilhaExcel() {
       R(t.cents), R(efeito), t.planCents ? R(t.planCents) : '', t.who || '', t.note || '',
       t.parcOf ? `${t.parcN}/${t.parcOf}` : '', t.kind === 'out' ? (t.res ? 'Sim' : 'Não') : '',
       card ? venceISO(a, txFat(a, t)) : t.kind === 'pay' ? venceISO(byId(t.to) || {}, t.faturaYM || ymOf(t.date)) : '',
-      (t.parts || []).filter(p => p.cents).map(p => `${p.note || 'item'} ${fmtCents(p.cents)}`).join('; ')];
+      (t.parts || []).filter(p => p.cents).map(p => `${p.note || 'item'} ${fmtCents(p.cents)}`).join('; '),
+      t.proj ? projName(t.proj) : '',
+      t.proj && t.projItem ? ((byId(t.proj)?.itens || []).find(i => i.id === t.projItem)?.name || '') : ''];
   });
 
   const meses = [...new Set(lista.map(bm))].sort();
   const resumo = meses.map(ym => {
-    const t = totals(txOfMonth(ym)), r = reservaInfo(ym);
-    const sobra = (t.in + t.planIn) - (t.out + t.planOut) - (r?.restante || 0);
+    const t = totals(txOfMonth(ym)), r = reservaInfo(ym), pr = projRestante(ym);
+    const sobra = (t.in + t.planIn) - (t.out + t.planOut) - (r?.restante || 0) - pr;
     const fm = fluxoMensais(ym);
     return [ym, R(t.in + t.planIn), R(t.in), R(t.out + t.planOut), R(t.out),
-      r ? R(r.cents) : '', r ? R(r.gasto) : '', r ? R(r.restante) : '', R(sobra), R(t.net), fm === null ? '' : R(fm)];
+      r ? R(r.cents) : '', r ? R(r.gasto) : '', r ? R(r.restante) : '', pr ? R(pr) : '', R(sobra), R(t.net), fm === null ? '' : R(fm)];
   });
+
+  const projetos = [];
+  for (const p of projs()) for (const m of projMeses(p)) {
+    const x = projMes(p, m);
+    projetos.push([p.name, p.status === 'encerrado' ? 'Encerrado' : 'Ativo', m, R(x.orc), R(x.usado), R(x.resta), x.estouro ? R(x.estouro) : '']);
+  }
 
   const porCat = [];
   for (const ym of meses) {
@@ -1650,12 +2460,15 @@ function planilhaExcel() {
       { h: 'Destino', t: 's', w: 16 }, { h: 'Valor', t: 'm', w: 12 }, { h: 'Efeito no orçamento', t: 'm', w: 12 },
       { h: 'Previsto antes da baixa', t: 'm', w: 12 }, { h: 'Quem', t: 's', w: 10 }, { h: 'Observação', t: 's', w: 30 },
       { h: 'Parcela', t: 's', w: 8 }, { h: 'Abate da reserva', t: 's', w: 9 }, { h: 'Vencimento da fatura', t: 'd', w: 11 },
-      { h: 'Itens que compõem', t: 's', w: 40 }] },
+      { h: 'Itens que compõem', t: 's', w: 40 }, { h: 'Projeto', t: 's', w: 14 }, { h: 'Item do projeto', t: 's', w: 16 }] },
     { name: 'Resumo mensal', rows: resumo, cols: [
       { h: 'Mês', t: 's', w: 9 }, { h: 'Receitas orçadas', t: 'm' }, { h: 'Receitas realizadas', t: 'm' },
       { h: 'Despesas orçadas', t: 'm' }, { h: 'Despesas realizadas', t: 'm' }, { h: 'Reserva do mês', t: 'm' },
-      { h: 'Reserva usada', t: 'm' }, { h: 'Reserva restante', t: 'm' }, { h: 'Sobra para guardar', t: 'm' },
-      { h: 'Resultado realizado', t: 'm' }, { h: 'Fluxo + mensais', t: 'm' }] },
+      { h: 'Reserva usada', t: 'm' }, { h: 'Reserva restante', t: 'm' }, { h: 'Projetos a gastar', t: 'm' },
+      { h: 'Sobra para guardar', t: 'm' }, { h: 'Resultado realizado', t: 'm' }, { h: 'Fluxo + mensais', t: 'm' }] },
+    { name: 'Projetos', rows: projetos, cols: [
+      { h: 'Projeto', t: 's', w: 18 }, { h: 'Situação', t: 's', w: 10 }, { h: 'Mês', t: 's', w: 9 },
+      { h: 'Orçado no mês', t: 'm' }, { h: 'Lançado', t: 'm' }, { h: 'Resta', t: 'm' }, { h: 'Passou', t: 'm' }] },
     { name: 'Categorias por mês', rows: porCat, cols: [
       { h: 'Mês', t: 's', w: 9 }, { h: 'Tipo', t: 's', w: 9 }, { h: 'Categoria', t: 's', w: 22 },
       { h: 'Orçado', t: 'm' }, { h: 'Realizado', t: 'm' }, { h: 'Falta', t: 'm' }, { h: 'Limite da categoria', t: 'm' }] },
@@ -1933,6 +2746,7 @@ function askNewBook() {
 loadLocal();
 applyTheme();
 seed();
+migrarProjetos();
 
 document.querySelectorAll('nav.tabs button[data-tab]').forEach(b => b.onclick = () => go(b.dataset.tab));
 $('#fab').onclick = () => openEntry(null);
