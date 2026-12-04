@@ -139,8 +139,15 @@ const MANUAL = [
     h: `<ol class="passos"><li>Em Ajustes › Compartilhar, aba <b>Orçamento separado</b>, toque em <b>Gerar convite</b>.</li>
       <li>Envie o link ou mostre o QR code. A pessoa abre, escolhe o nome e <b>cria a senha dela</b>.</li></ol>
       <p>Ela começa com um orçamento vazio, só dela. Ela não vê o seu, e a sua senha não abre o dela.</p>
-      <p>Para ela dividir com quem mora junto, ela mesma compartilha pelo app dela, em Ajustes › Compartilhar, e a outra pessoa entra com a mesma senha.</p>`,
+      <p>Para ela dividir com quem mora junto, ela mesma compartilha pelo app dela, em Ajustes › Compartilhar, e a outra pessoa entra com a mesma senha.</p>
+      <p>Os dados dela saem do celular <b>embaralhados com a senha dela</b>: o arquivo fica no seu Google Drive, mas nem você consegue ler.</p>`,
     ir: ['Gerar convite', () => (CFG.scriptUrl ? openShare(CFG.book ? 'mesmo' : 'novo') : go('ajustes'))] },
+  { id: 'protegido', s: 'Compartilhar e sincronizar', t: 'Dados embaralhados no orçamento separado', k: 'criptografia embaralhado protegido privacidade ninguém ler drive dono trancado cadeado segurança',
+    h: `<p>No orçamento separado (pai, mãe, amigos), cada lançamento sai do celular embaralhado com a senha do orçamento. O arquivo no Google Drive de quem enviou o convite guarda só números e letras sem sentido: nem o dono do Drive lê valores, nomes ou categorias.</p>
+      <p>Só abre quem tem a senha. Por isso: <b>guarde a senha</b>. Se ela for esquecida em todos os celulares, não há como recuperar os dados.</p>
+      <p>Use uma senha longa, como uma frase de 3 ou 4 palavras: senha curta é mais fácil de descobrir.</p>
+      <p>O que já estava lançado não se perde: na primeira sincronização depois da atualização, o app manda tudo de novo, já embaralhado.</p>
+      <p>O orçamento principal (o seu, no seu próprio Drive) continua como sempre.</p>` },
   { id: 'juntos', s: 'Compartilhar e sincronizar', t: 'Dois celulares editando ao mesmo tempo', k: 'conflito ao mesmo tempo dois celulares simultâneo junta alteração perdida comparar',
     h: `<p>Se vocês dois mexem no mesmo lançamento, o app junta: o que só você mudou fica, e o que só a outra pessoa mudou entra.</p>
       <p>Se os dois mudaram o <b>mesmo campo</b> (o valor, por exemplo), fica a mudança mais recente e a outra aparece em <b>Pendências</b>, com <b>Comparar</b> para escolher qual manter.</p>
@@ -167,13 +174,24 @@ const MANUAL = [
   { id: 'apagar', s: 'Organização e segurança', t: 'Apagar os dados deste aparelho', k: 'apagar limpar zerar resetar',
     h: `<p>Ajustes › Backup › <b>Apagar tudo deste aparelho</b> limpa só este celular. Com a sincronização ligada, os dados voltam do servidor na próxima vez.</p>
       <p>Se ainda houver alterações não enviadas, o app avisa antes.</p>` },
+  { id: 'pin', s: 'Organização e segurança', t: 'PIN ao abrir o app', k: 'pin senha bloqueio bloquear trancar abrir app código 4 números cadeado privacidade',
+    h: `<ol class="passos"><li>Em Ajustes › Segurança, cadastre o <b>e-mail para recuperar o PIN</b>. Chega um código de 6 números para confirmar.</li>
+      <li>Toque em <b>PIN ao abrir</b> e digite 4 números duas vezes.</li></ol>
+      <p>O app pede o PIN ao abrir e quando você volta depois de 1 minuto fora. Cada celular tem o seu.</p>
+      <p>Trocar ou desligar: Ajustes › Segurança › PIN ao abrir (pede o PIN atual).</p>
+      <p>O PIN impede que alguém com o seu celular na mão abra o app. Errar 5 vezes faz esperar antes de tentar de novo.</p>`,
+    ir: ['Abrir Ajustes', () => go('ajustes')] },
   { id: 'tema', s: 'Organização e segurança', t: 'Tema claro ou escuro', k: 'tema escuro claro cor aparência noite',
     h: `<p>Ajustes › Aparência › <b>Tema</b>: cada toque alterna entre automático (segue o celular), claro e escuro.</p>` },
 
   /* ---------------- perguntas ---------------- */
   { id: 'fq-senha', s: 'Perguntas frequentes', t: 'Esqueci a senha', k: 'senha esqueci perdi recuperar',
     h: `<p>Num celular que já está ligado, abra Ajustes › <b>Senha</b>: ela aparece ali.</p>
-      <p>Num orçamento separado, só quem usa conhece a senha. Se ninguém lembrar, quem enviou o convite pode criar um novo.</p>` },
+      <p>Num orçamento separado, só quem usa conhece a senha, e é ela que embaralha os dados. Se ninguém lembrar, os dados não têm como ser recuperados: quem enviou o convite pode criar um orçamento novo, vazio.</p>
+      <p>Esqueceu o PIN de 4 números? Veja <b>Esqueci o PIN</b>.</p>` },
+  { id: 'fq-pin', s: 'Perguntas frequentes', t: 'Esqueci o PIN', k: 'pin esqueci perdi recuperar código email bloqueado',
+    h: `<p>Na tela do PIN, toque em <b>Esqueci o PIN</b> › <b>Enviar código</b>. Chega no seu e-mail um código de 6 números (olhe também no spam). Digite no app e crie um PIN novo.</p>
+      <p>Sem acesso ao e-mail? Na mesma tela, use a <b>senha do orçamento</b> (a da sincronização).</p>` },
   { id: 'fq-cartao', s: 'Perguntas frequentes', t: 'Por que a compra no cartão foi para o mês seguinte?', k: 'cartão mês seguinte errado fatura',
     h: `<p>Porque ela conta no mês em que a fatura vence. Se a compra foi depois do dia que vira, ela entra na fatura seguinte.</p>
       <p>Confira o dia que vira do cartão na guia Contas.</p>` },
@@ -181,7 +199,8 @@ const MANUAL = [
     h: `<p>Sim. Depois de aberto uma vez (ou instalado), o app funciona sem internet. O que você lançar fica na fila e sobe quando a internet voltar.</p>` },
   { id: 'fq-dados', s: 'Perguntas frequentes', t: 'Onde ficam meus dados? Quem mais vê?', k: 'privacidade segurança dados quem vê google drive',
     h: `<p>No seu celular e num arquivo no Google Drive de quem configurou a Caderneta. No app, só entra quem tem o convite e a senha do orçamento.</p>
-      <p>A senha nunca vai em link ou QR code.</p>` },
+      <p>No orçamento separado, o arquivo guarda os dados embaralhados com a senha: nem o dono do Drive lê. Veja <b>Dados embaralhados no orçamento separado</b>.</p>
+      <p>A senha nunca vai em link ou QR code. Para ninguém abrir o app no seu celular, ligue o <b>PIN ao abrir</b>.</p>` },
   { id: 'fq-negativa', s: 'Perguntas frequentes', t: 'A sobra do mês ficou negativa', k: 'negativo vermelho estourou faltando dinheiro',
     h: `<p>O mês está planejado para gastar mais do que entra. Veja em <b>Para onde foi</b> o que pesa mais, reduza limites ou a reserva do mês, ou adie despesas previstas.</p>
       <p>A Projeção mostra se algum mês à frente vai ficar no vermelho.</p>` },

@@ -1,6 +1,6 @@
 /* Cache simples: o app abre offline; os dados moram no proprio aparelho. */
-const CACHE = 'caderneta-v10';
-const ASSETS = ['./', './index.html', './app.js', './manual.js', './qrcode.js', './xlsx.js', './manifest.webmanifest',
+const CACHE = 'caderneta-v11';
+const ASSETS = ['./', './index.html', './app.js', './manual.js', './trava.js', './qrcode.js', './xlsx.js', './manifest.webmanifest',
                 './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', e => {

@@ -1,5 +1,10 @@
 /**
- * Caderneta — servidor de sincronização (Google Apps Script) · v3
+ * Caderneta — servidor de sincronização (Google Apps Script) · v4
+ *
+ * v4: manda o código por e-mail para o PIN do app (função mail_). Depois de
+ * colar, rode autorizarEmail uma vez e publique uma NOVA VERSÃO da implantação.
+ * Orçamentos separados chegam embaralhados pelo app (criptografia no celular):
+ * o script só junta por id e updatedAt, sem ler o conteúdo.
  *
  * Guarda os dados em arquivos JSON no Drive da conta que publicou este script
  * e faz o merge dos registros que chegam dos celulares.
@@ -69,7 +74,7 @@ function json_(o) {
 
 /** Aberto no navegador: confirma que o script está no ar, sem expor nada. */
 function doGet() {
-  return json_({ ok: true, service: 'caderneta', v: 3, hint: 'use POST' });
+  return json_({ ok: true, service: 'caderneta', v: 4, hint: 'use POST' });
 }
 
 /** Ações do dono (exigem PASS): criar, listar e remover orçamentos separados. */
@@ -102,9 +107,62 @@ function admin_(req) {
   return json_({ ok: false, error: 'acao desconhecida' });
 }
 
+/**
+ * Código por e-mail (v4): confirmar o e-mail de quem liga o PIN no app, ou
+ * recuperar o PIN esquecido. Exige a senha do orçamento, como a sincronização.
+ * O texto é fixo (só o código de 6 números muda), o e-mail não fica guardado
+ * aqui e há limite de 5 envios por hora por orçamento.
+ * O e-mail sai da conta Google que publicou este script.
+ */
+const MAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+function mail_(req) {
+  const book = req.book ? String(req.book) : '';
+  if (book) {
+    if (!BOOK_RE.test(book)) return json_({ ok: false, error: 'orcamento invalido' });
+    const meta = getBook_(book);
+    if (!meta || !meta.hash) return json_({ ok: false, error: 'orcamento nao encontrado' });
+    if (meta.hash !== hash_(book, String(req.pass || ''))) return json_({ ok: false, error: 'senha invalida' });
+  } else if (req.pass !== PASS) return json_({ ok: false, error: 'senha invalida' });
+
+  const to = String(req.to || '').trim();
+  const code = String(req.code || '');
+  if (to.length > 254 || !MAIL_RE.test(to)) return json_({ ok: false, error: 'email invalido' });
+  if (!/^\d{6}$/.test(code)) return json_({ ok: false, error: 'codigo invalido' });
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) return json_({ ok: false, error: 'ocupado, tente de novo' });
+  try {
+    const k = 'mail:' + (book || 'principal'), agora = Date.now();
+    let lim = JSON.parse(props_().getProperty(k) || '{"t":0,"n":0}');
+    if (agora - lim.t > 3600000) lim = { t: agora, n: 0 };
+    if (lim.n >= 5) return json_({ ok: false, error: 'muitos emails' });
+    lim.n++;
+    props_().setProperty(k, JSON.stringify(lim));
+  } finally {
+    lock.releaseLock();
+  }
+
+  const pra = req.why === 'pin' ? 'criar um PIN novo' : 'confirmar este e-mail';
+  MailApp.sendEmail({
+    to: to,
+    name: 'Caderneta',
+    subject: 'Código da Caderneta: ' + code,
+    body: 'Seu código da Caderneta é ' + code + '.\n\n' +
+      'Digite no app para ' + pra + '. Ele vale por 15 minutos.\n\n' +
+      'Se não foi você que pediu, ignore este e-mail. Ninguém da Caderneta pede este código por mensagem ou telefone.'
+  });
+  return json_({ ok: true });
+}
+
+/** Rode UMA vez no editor (botão Executar) para autorizar o envio de e-mail. */
+function autorizarEmail() {
+  Logger.log('ok — envio de e-mail autorizado; cota de hoje: %s', MailApp.getRemainingDailyQuota());
+}
+
 function doPost(e) {
   try {
     const req = JSON.parse(e.postData.contents);
+    if (req.action === 'mail') return mail_(req);
     if (req.action) return admin_(req);
 
     const book = req.book ? String(req.book) : '';

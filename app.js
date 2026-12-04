@@ -255,19 +255,107 @@ function mergeRecs(incoming) {
   return { n, juntados, conflitos };
 }
 
+/* ========================= criptografia ========================= */
+/* Orçamento separado (pai, mãe, amigos): cada registro sai deste celular
+   embaralhado com uma chave tirada da senha do orçamento, e o servidor guarda só
+   { id, updatedAt, v, enc }. Quem abre o arquivo no Drive não lê valores, nomes
+   nem categorias. Sem a senha não há como recuperar. O orçamento principal (sem
+   CFG.book) continua como sempre: o arquivo já está no Drive do próprio dono.
+   O script não muda: ele junta por id e updatedAt e guarda o objeto como chega. */
+const CRIPTO_V = 1, CRIPTO_ITER = 250000;
+const criptoLigada = () => !!CFG.book;
+let _chave = null, _chaveDe = '';
+async function chaveCripto() {
+  if (!window.crypto?.subtle) throw new Error('Este navegador não consegue proteger os dados. Atualize o navegador do celular.');
+  if (!CFG.pass) throw new Error('Falta a senha deste orçamento.');
+  const de = CFG.book + '|' + CFG.pass;
+  if (_chave && _chaveDe === de) return _chave;
+  const te = new TextEncoder();
+  const base = await crypto.subtle.importKey('raw', te.encode(CFG.pass), 'PBKDF2', false, ['deriveKey']);
+  _chave = await crypto.subtle.deriveKey(
+    { name: 'PBKDF2', hash: 'SHA-256', salt: te.encode('caderneta-cripto|' + CFG.book), iterations: CRIPTO_ITER },
+    base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  _chaveDe = de;
+  return _chave;
+}
+const bytesB64 = u8 => { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
+const b64Bytes = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+/* id e updatedAt ficam à vista (o script precisa deles) e entram na conta da
+   autenticação: trocar um pelo outro no servidor faz o registro não abrir */
+const aadDe = (id, at) => new TextEncoder().encode(id + '|' + (at || 0));
+async function cifrar(r) {
+  const k = await chaveCripto();
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const { _seq, ...limpo } = r;
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aadDe(r.id, r.updatedAt) },
+    k, new TextEncoder().encode(JSON.stringify(limpo))));
+  const tudo = new Uint8Array(iv.length + ct.length); tudo.set(iv); tudo.set(ct, iv.length);
+  return { id: r.id, updatedAt: r.updatedAt || 0, v: CRIPTO_V, enc: bytesB64(tudo) };
+}
+async function decifrar(e) {
+  if (e.v !== CRIPTO_V) throw new Error('formato ' + e.v + ' desconhecido');
+  const k = await chaveCripto();
+  const tudo = b64Bytes(e.enc);
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: tudo.subarray(0, 12), additionalData: aadDe(e.id, e.updatedAt) }, k, tudo.subarray(12));
+  const r = JSON.parse(new TextDecoder().decode(pt));
+  if (r.id !== e.id || (r.updatedAt || 0) !== (e.updatedAt || 0)) throw new Error('registro trocado');
+  if (e._seq) r._seq = e._seq;
+  return r;
+}
+/* uma versão antiga do app, em outro celular, pode ter guardado o registro ainda
+   embaralhado: abre aqui antes de juntar */
+async function abrirGuardados() {
+  let k = 0;
+  for (const r of Object.values(DB.recs)) {
+    if (!r.enc) continue;
+    try { aceitar(await decifrar(r)); k++; } catch (e) { console.error('não abriu', r.id, e); }
+  }
+  if (k) { saveDB(); saveDirty(); }
+}
+/* chegou aberto do servidor (de antes da criptografia, ou de um celular com o app
+   antigo): manda de novo, embaralhado. Só o carimbo sobe, para o servidor trocar
+   a versão aberta; quem alterou continua o mesmo. */
+function reembaralhar(ids) {
+  let k = 0;
+  for (const id of ids) {
+    const r = DB.recs[id];
+    if (!r || r.enc || DIRTY[id]) continue;   /* na fila já vai embaralhado */
+    r.updatedAt = (r.updatedAt || 0) + 1;
+    marcar(r); k++;
+  }
+  if (k) { saveDB(); saveDirty(); }
+  return k;
+}
+
 /* ========================= sincronização ========================= */
 let syncing = false, syncTimer = null;
 
 async function chamarScript(recs) {
+  const cripto = criptoLigada();
+  if (cripto) await chaveCripto();
+  /* envelope que este aparelho não conseguiu abrir nunca volta ao servidor */
+  const envio = cripto ? await Promise.all(recs.filter(r => !r.enc).map(cifrar)) : recs;
   const res = await fetch(CFG.scriptUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-    body: JSON.stringify({ pass: CFG.pass, since: CFG.lastSeq || 0, recs, ...(CFG.book ? { book: CFG.book } : {}) })
+    body: JSON.stringify({ pass: CFG.pass, since: CFG.lastSeq || 0, recs: envio, ...(CFG.book ? { book: CFG.book } : {}) })
   });
   if (!res.ok) throw new Error('o servidor respondeu ' + res.status);
   const j = await res.json();
   if (!j.ok) throw new Error({ 'senha invalida': 'Senha de sincronização errada.', 'senha curta': 'A senha precisa ter pelo menos 6 caracteres.',
     'orcamento nao encontrado': 'Este orçamento não existe mais no servidor.' }[j.error] || j.error || 'erro no servidor');
+  j.recs = Array.isArray(j.recs) ? j.recs : [];
+  j.falhas = 0; j.claros = [];
+  if (cripto) {
+    const abertos = [];
+    for (const e of j.recs) {
+      if (!e || !e.id) continue;
+      if (!e.enc) { j.claros.push(e.id); abertos.push(e); continue; }
+      try { abertos.push(await decifrar(e)); }
+      catch (err) { console.error('não abriu', e.id, err); j.falhas++; }
+    }
+    j.recs = abertos;
+  }
   return j;
 }
 
@@ -281,14 +369,21 @@ async function sync({ interactive = false } = {}) {
        depois envia a fila; senão a versão daqui apagaria o que o outro mudou
        em outros campos do mesmo lançamento. Cada registro sai da fila só
        quando o servidor confirma. */
-    let n = 0, conflitos = 0;
+    let n = 0, conflitos = 0, falhas = 0, protegidos = 0;
+    const cripto = criptoLigada();
+    if (cripto) {
+      await abrirGuardados();
+      /* 1ª vez com criptografia neste orçamento: baixa tudo de novo para achar
+         o que ainda está aberto no servidor e mandar embaralhado */
+      if (!CFG.criptoMig) CFG.lastSeq = 0;
+    }
     for (let volta = 0; volta < 4; volta++) {
       for (const id of Object.keys(DIRTY)) if (!DB.recs[id]) delete DIRTY[id];
       const pend = volta === 0 ? [] : Object.keys(DIRTY).map(id => copia(DB.recs[id]));
       const j = await chamarScript(pend);
-      const recv = Array.isArray(j.recs) ? j.recs : [];
+      const recv = j.recs;
       const m = mergeRecs(recv);
-      n += m.n; conflitos += m.conflitos;
+      n += m.n; conflitos += m.conflitos; falhas += j.falhas;
       const vieram = new Set(recv.map(r => r.id));
       for (const r of pend) {
         const d = DIRTY[r.id];
@@ -296,19 +391,23 @@ async function sync({ interactive = false } = {}) {
         if (d.at === r.updatedAt) delete DIRTY[r.id];
         else d.base = r;                          /* alterado de novo durante o envio: segue na fila */
       }
+      if (j.claros.length) protegidos += reembaralhar(j.claros);
       saveDirty();
       CFG.lastSeq = j.seq || CFG.lastSeq;
+      if (cripto) CFG.criptoMig = true;         /* o que falta enviar está na fila */
       saveCfg();
       if (!Object.keys(DIRTY).length) break;
-      if (volta > 0 && !m.juntados) break;        /* o resto foi alterado agora; vai no próximo */
+      if (volta > 0 && !m.juntados && !protegidos) break;   /* o resto foi alterado agora; vai no próximo */
     }
     if (n) migrarProjetos();   /* um projeto pode ter chegado agora de outro celular */
     CFG.lastSync = now();
     saveCfg();
 
     if (n) render();
-    if (conflitos) toast(`Sincronizado — ${conflitos} alteraç${conflitos > 1 ? 'ões' : 'ão'} ao mesmo tempo. Veja em Pendências.`);
+    if (falhas) toast(`${falhas} registro${falhas > 1 ? 's' : ''} do servidor não abri${falhas > 1 ? 'ram' : 'u'} com esta senha. Os demais estão em dia.`);
+    else if (conflitos) toast(`Sincronizado — ${conflitos} alteraç${conflitos > 1 ? 'ões' : 'ão'} ao mesmo tempo. Veja em Pendências.`);
     else if (n) toast(`Sincronizado — ${n} atualizaç${n > 1 ? 'ões' : 'ão'} recebida${n > 1 ? 's' : ''}.`);
+    else if (protegidos) toast(`Orçamento protegido — ${protegidos} registro${protegidos > 1 ? 's' : ''} embaralhado${protegidos > 1 ? 's' : ''} no servidor.`);
     else if (interactive) toast('Sincronizado. Tudo em dia.');
   } catch (e) {
     console.error(e);
@@ -651,7 +750,7 @@ function openBaixa(t) {
       <div style="height:8px"></div>`,
     after: () => {
       $('#b-ok').onclick = salvar;
-      setTimeout(() => { const i = $('#b-val'); i.focus(); i.select(); }, 120);
+      setTimeout(() => { const i = $('#b-val'); i?.focus(); i?.select(); }, 120);
     }
   });
   function salvar() {
@@ -1850,6 +1949,21 @@ function renderAjustes() {
     </div>
 
     <div class="sect">
+      <div class="sect-h"><h2>Segurança</h2></div>
+      <div class="rows">
+        <button class="set-row" id="s-pin">
+          <div><div class="k">PIN ao abrir</div><div class="d">4 números pedidos ao abrir o app neste celular</div></div>
+          <span class="v">${pinLigado() ? 'ligado' : 'ligar'}</span></button>
+        <button class="set-row" id="s-email">
+          <div><div class="k">E-mail para recuperar o PIN</div><div class="d">obrigatório para ligar o PIN; fica só neste celular</div></div>
+          <span class="v">${CFG.email && CFG.emailOk ? esc(mascararEmail(CFG.email)) : 'cadastrar'}</span></button>
+        ${CFG.book ? `<button class="set-row" id="s-cripto">
+          <div><div class="k">Dados embaralhados no servidor</div><div class="d">com a senha deste orçamento: nem o dono do Google Drive consegue ler. Sem a senha, não há como recuperar</div></div>
+          <span class="v">ligado</span></button>` : ''}
+      </div>
+    </div>
+
+    <div class="sect">
       <div class="sect-h"><h2>Sincronizar</h2></div>
       <div class="rows">
         <div class="set-row">
@@ -1861,7 +1975,7 @@ function renderAjustes() {
           <div><div class="k">Endereço do script</div><div class="d">a URL que o Apps Script gerou</div></div>
           <span class="v">${CFG.scriptUrl ? '…' + CFG.scriptUrl.slice(-12) : 'definir'}</span></button>
         <button class="set-row" id="s-pass">
-          <div><div class="k">Senha</div><div class="d">a mesma nos dois celulares</div></div>
+          <div><div class="k">Senha</div><div class="d">${CFG.book ? 'a mesma em todos os celulares deste orçamento; é ela que embaralha os dados' : 'a mesma nos dois celulares'}</div></div>
           <span class="v">${CFG.pass ? '••••••••' : 'definir'}</span></button>
         <button class="set-row" id="s-share">
           <div><div class="k">Compartilhar</div><div class="d">${CFG.book
@@ -1934,6 +2048,9 @@ function renderAjustes() {
   $('#s-pend').onclick = openPendencias;
   $('#s-proj').onclick = openProjList;
   $('#s-lixo').onclick = openLixeira;
+  $('#s-pin').onclick = abrirPinAjustes;
+  $('#s-email').onclick = () => (CFG.email && CFG.emailOk ? trocarEmail() : cadastrarEmail());
+  if (CFG.book) $('#s-cripto').onclick = () => abrirTopico('protegido');
   $('#s-theme').onclick = () => {
     CFG.theme = { auto: 'light', light: 'dark', dark: 'auto' }[CFG.theme];
     saveCfg(); applyTheme(); renderAjustes();
@@ -2906,7 +3023,8 @@ function openShare(modo = 'mesmo', para = null) {
   /* orçamento separado: vazio, só da pessoa, com a senha dela */
   const novo = `<div class="share-box"><b>Para pai, mãe, amigos</b>: cada convite cria um orçamento novo e vazio, só da pessoa,
         com a senha que ela mesma cria. Ela não vê o seu orçamento, e a sua senha não abre o dela.
-        Os dados ficam num arquivo separado no seu Google Drive.</div>
+        Os dados ficam num arquivo separado no seu Google Drive, <b>embaralhados com a senha dela</b>: nem você consegue ler.
+        Avise a pessoa para guardar a senha, porque sem ela não há como recuperar os dados.</div>
       ${passos([
         'Escreva para quem é e toque em Gerar convite.',
         'Mostre o QR code ou envie o link. A pessoa abre, escolhe o nome dela e cria uma senha dela.',
@@ -3026,7 +3144,7 @@ function readInvite() {
     limparLocal();
   }
   if (inv.nb) seed();   /* orçamento novo começa com contas e categorias de exemplo */
-  if (outro) { CFG.scriptUrl = inv.u; CFG.book = book; CFG.pass = ''; CFG.lastSeq = 0; }
+  if (outro) { CFG.scriptUrl = inv.u; CFG.book = book; CFG.pass = ''; CFG.lastSeq = 0; CFG.criptoMig = false; }
 
   if (inv.nb) { saveCfg(); askNewBook(); return true; }
   if (Array.isArray(inv.p) && inv.p.length) CFG.people = inv.p.map(String);
@@ -3054,10 +3172,12 @@ function askNewBook() {
     html: `<p class="note" style="margin:0 2px 12px;font-size:12.5px">Você recebeu um convite para um orçamento só seu na Caderneta.
         Escolha seu nome e crie uma senha. Para dividir com alguém, mande o mesmo convite e use a mesma senha no outro celular.</p>
       <div class="field"><label>Seu nome</label><input id="nb-nome" autocomplete="given-name" autocapitalize="words"></div>
-      <div class="field"><label>Senha (mínimo 6 caracteres)</label><input id="nb-p1" type="password" autocomplete="new-password"></div>
+      <div class="field"><label>Senha (uma frase curta é o melhor, ex.: 3 palavras)</label><input id="nb-p1" type="password" autocomplete="new-password"></div>
       <div class="field"><label>Repita a senha</label><input id="nb-p2" type="password" autocomplete="new-password"></div>
-      <p class="note">Se este orçamento já tem senha (criada em outro celular), use a mesma. Os dados ficam num arquivo separado,
-        no Google Drive de quem enviou o convite.</p>
+      <div class="share-box warn"><b>Guarde bem esta senha.</b> Seus dados saem do celular embaralhados com ela:
+        nem quem enviou o convite consegue ler, mesmo o arquivo estando no Google Drive dele.
+        Se ela for esquecida em todos os celulares, não há como recuperar os dados.</div>
+      <p class="note">Se este orçamento já tem senha (criada em outro celular), use a mesma.</p>
       <button class="btn" id="nb-ok">Começar</button><div style="height:6px"></div>`,
     after: () => { $('#nb-ok').onclick = ok; setTimeout(() => $('#nb-nome')?.focus(), 120); }
   });
@@ -3066,6 +3186,7 @@ function askNewBook() {
     if (!nome) return toast('Diga seu nome.');
     if (p1.length < 6) return toast('A senha precisa ter pelo menos 6 caracteres.');
     if (p1 !== p2) return toast('As senhas não conferem.');
+    if (p1.length < 10 && !confirm('Senha curta é mais fácil de descobrir, e é ela que tranca seus dados. Se este orçamento já usa essa senha, tudo bem. Usar mesmo assim?')) return;
     CFG.people = [nome]; CFG.who = nome; CFG.deviceName = 'Celular ' + nome; CFG.pass = p1;
     saveCfg(); closeSheet(); render(); sync({ interactive: true });
   }
@@ -3086,6 +3207,7 @@ $('#mnext').onclick = () => { state.ym = shiftYM(state.ym, 1); state.selDay = 0;
 addEventListener('scroll', () => $('header.top').classList.toggle('stuck', scrollY > 6), { passive: true });
 addEventListener('keydown', e => { if (e.key === 'Escape') closeSheet(); });
 
+trancar();   /* PIN ao abrir: a tela de bloqueio fica por cima de tudo */
 const invited = readInvite();
 render();
 
