@@ -69,7 +69,7 @@ const HORIZONTE = 12;           /* meses da projeção e teto da recorrência */
 let DB = { recs: {} };
 let CFG = {
   schema: 0, deviceId: '', deviceName: '', who: 'Filipe', people: ['Filipe', 'Mariana'],
-  scriptUrl: '', pass: '', lastSeq: 0, pushedAt: 0, lastSync: 0, autoSync: true,
+  scriptUrl: '', pass: '', book: '', lastSeq: 0, pushedAt: 0, lastSync: 0, autoSync: true,
   theme: 'auto'
 };
 
@@ -158,12 +158,12 @@ async function sync({ interactive = false } = {}) {
     const res = await fetch(CFG.scriptUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ pass: CFG.pass, since: CFG.lastSeq || 0, recs: pend })
+      body: JSON.stringify({ pass: CFG.pass, since: CFG.lastSeq || 0, recs: pend, ...(CFG.book ? { book: CFG.book } : {}) })
     });
     if (!res.ok) throw new Error('o servidor respondeu ' + res.status);
     const j = await res.json();
-    if (!j.ok) throw new Error(j.error === 'senha invalida'
-      ? 'Senha de sincronização errada.' : (j.error || 'erro no servidor'));
+    if (!j.ok) throw new Error({ 'senha invalida': 'Senha de sincronização errada.', 'senha curta': 'A senha precisa ter pelo menos 6 caracteres.',
+      'orcamento nao encontrado': 'Este orçamento não existe mais no servidor.' }[j.error] || j.error || 'erro no servidor');
 
     const recv = Array.isArray(j.recs) ? j.recs : [];
     const n = mergeRecs(recv);
@@ -283,6 +283,11 @@ function venceYM(a, ym) {
   return (a.dueDay || 5) > (a.closeDay || 28) ? ym : shiftYM(ym, 1);
 }
 const venceISO = (a, ym) => dateIn(venceYM(a, ym), a.dueDay || 5);
+const fmtD = iso => `${pad2(dayOf(iso))}/${iso.slice(5, 7)}/${iso.slice(2, 4)}`;
+/* texto da fatura em que uma compra cai: "cai na fatura que vence em 08/01/27" */
+const faturaTexto = (a, iso, fat) => `cai na fatura que vence em ${fmtD(venceISO(a, fat || faturaYM(a, iso)))}`;
+const isoAdd = (iso, n) => { const d = parseISO(iso); d.setDate(d.getDate() + n); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; };
+const diasEntre = (a, b) => Math.round((parseISO(b) - parseISO(a)) / 86400000);
 
 /* quanto foi lançado na fatura; onlyDone ignora o que ainda é previsão */
 function faturaTotal(a, ym, onlyDone) {
@@ -340,6 +345,8 @@ function applyTheme() {
   const dark = CFG.theme === 'dark' || (CFG.theme === 'auto' && mq.matches);
   document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
   const tc = $('#tc'); if (tc) tc.setAttribute('content', dark ? '#171C1A' : '#F5F6F4');
+  /* com tema escolhido, o celular não pode escurecer a página por conta própria */
+  const cs = $('#cs'); if (cs) cs.setAttribute('content', CFG.theme === 'auto' ? 'light dark' : dark ? 'only dark' : 'only light');
 }
 mq.addEventListener?.('change', () => { if (CFG.theme === 'auto') applyTheme(); });
 
@@ -368,7 +375,20 @@ function render() {
 const CHECK = '<svg viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>';
 const SETA = '<svg viewBox="0 0 24 24"><path d="M4 12h16M14 6l6 6-6 6"/></svg>';
 
-function rowTx(x) {
+/* etiqueta de data: vencido, hoje, ou o dia previsto; sem data, "a definir" */
+function dtTag(x) {
+  if (!x.date) return '<span class="dt">a definir</span>';
+  const td = todayISO();
+  if (!isDone(x) && x.date < td) {
+    const n = diasEntre(x.date, td);
+    return `<span class="dt late">vencido ${n === 1 ? 'ontem' : `há ${n} dias`}</span>`;
+  }
+  if (x.date === td) return '<span class="dt soon">hoje</span>';
+  return `<span class="dt">${pad2(dayOf(x.date))}/${x.date.slice(5, 7)}</span>`;
+}
+const rowTxD = x => rowTx(x, true);
+
+function rowTx(x, comData) {
   const done = isDone(x);
   const sign = x.kind === 'in' ? 'i' : x.kind === 'out' ? 'o' : 'x';
   const label = x.kind === 'pay'
@@ -377,7 +397,7 @@ function rowTx(x) {
   const ajust = x.planCents && x.planCents !== x.cents ? `previsto ${bare(x.planCents)}` : '';
   const sub = [x.note, (x.kind === 'xfer' || x.kind === 'pay') ? '' : acctName(x.acct), x.who, ajust]
     .filter(Boolean).join(' · ');
-  const pills = (x.serie ? '<span class="pill">série</span>' : '')
+  const pills = (x.parcOf ? `<span class="pill">${x.parcN}/${x.parcOf}</span>` : x.serie ? '<span class="pill">série</span>' : '')
     + (x.useParts && x.parts?.length ? `<span class="pill">${x.parts.length} itens</span>` : '')
     + (x.res ? '<span class="pill">reserva</span>' : '');
   const pre = x.kind === 'in' ? '+' : (x.kind === 'out' || x.kind === 'pay') ? '−' : '';
@@ -385,7 +405,7 @@ function rowTx(x) {
     <button class="mark ${done ? 'done ' + sign : ''}" data-toggle="${x.id}"
       aria-label="${done ? 'Marcar como previsto' : 'Marcar como feito'}">${x.kind === 'in' ? CHECK : x.kind === 'out' || x.kind === 'pay' ? CHECK : SETA}</button>
     <button class="mid" data-open="${x.id}" style="text-align:left;background:none">
-      <span class="t1" style="display:block">${esc(label)}${pills}</span>
+      <span class="t1" style="display:block">${comData === true ? dtTag(x) : ''}${esc(label)}${pills}</span>
       <span class="t2" style="display:block">${esc(sub)}</span>
     </button>
     <button class="amt ${sign}" data-open="${x.id}">${pre}${bare(x.cents)}</button>
@@ -439,6 +459,54 @@ function openBaixa(t) {
   }
 }
 
+/* ========================= avisos do dia ========================= */
+/* O que passou da data e segue como previsto (pode ter sido esquecido) e o que
+   vence ou entra nos próximos 7 dias. Compras no cartão entram pela fatura. */
+function avisos() {
+  const td = todayISO(), ate = isoAdd(td, 7), desde = isoAdd(td, -90);
+  const it = [];
+  for (const t of txs()) {
+    if (isDone(t) || t.kind === 'pay') continue;
+    if (isCard(t.acct) && (t.kind === 'out' || t.kind === 'in')) continue;
+    if (t.date >= desde && t.date <= ate)
+      it.push({ id: t.id, date: t.date, kind: t.kind, label: t.note || catName(t.cat), cents: t.cents });
+  }
+  for (const a of cards()) for (let k = -3; k <= 1; k++) {
+    const comp = compFor(a, shiftYM(ymOf(td), k));
+    const v = venceISO(a, comp), ab = faturaAberta(a, comp);
+    if (ab > 0 && v >= desde && v <= ate && !it.some(x => x.card === a.id && x.comp === comp))
+      it.push({ card: a.id, comp, date: v, kind: 'out', label: 'Fatura ' + a.name, cents: ab });
+  }
+  it.sort((a, b) => a.date.localeCompare(b.date));
+  return { td, atrasados: it.filter(x => x.date < td), proximos: it.filter(x => x.date >= td) };
+}
+function avisosHTML() {
+  const { td, atrasados, proximos } = avisos();
+  const soma = (l, k) => l.filter(x => x.kind === k).reduce((s, x) => s + x.cents, 0);
+  const pagar = proximos.filter(x => x.kind === 'out'), receber = proximos.filter(x => x.kind === 'in');
+  const li = x => {
+    const quando = x.date < td ? `<span class="late">${diasEntre(x.date, td) === 1 ? 'ontem' : `há ${diasEntre(x.date, td)} dias`}</span>`
+      : x.date === td ? 'hoje' : fmtD(x.date).slice(0, 5);
+    return `<li><button ${x.id ? `data-av="${x.id}"` : `data-avc="${x.card}" data-comp="${x.comp}"`}>
+      <span>${quando} · ${esc(x.label)}</span><span class="v">${x.kind === 'in' ? '+' : '−'}${bare(x.cents)}</span></button></li>`;
+  };
+  const partes = [];
+  if (atrasados.length) partes.push(`<b>${atrasados.length}</b> ${atrasados.length === 1 ? 'item passou' : 'itens passaram'} da data sem baixa`);
+  if (pagar.length) partes.push(`<b>${pagar.length}</b> a pagar nos próximos 7 dias (${money(soma(pagar, 'out'))})`);
+  if (receber.length) partes.push(`<b>${receber.length}</b> a receber (${money(soma(receber, 'in'))})`);
+  const frase = !partes.length ? 'Nada vence nos próximos 7 dias e não há nada atrasado.'
+    : (partes.length > 1 ? partes.slice(0, -1).join('; ') + ' e ' + partes[partes.length - 1] : partes[0]) + '.';
+  return `<div class="alerta${atrasados.length ? ' warn' : ''}" id="avisos">
+    <div class="ah">Hoje, ${fmtD(td).slice(0, 5)}</div>
+    <div>${frase}${atrasados.length ? ' Confira: se já pagou ou recebeu, toque para baixar; se esqueceu de lançar, lance agora.' : ''}</div>
+    ${atrasados.length || proximos.length ? `<ul>${[...atrasados, ...proximos].slice(0, 7).map(li).join('')}</ul>` : ''}
+  </div>`;
+}
+function wireAvisos(root) {
+  root.querySelectorAll('[data-av]').forEach(b => b.onclick = () => openBaixa(byId(b.dataset.av)));
+  root.querySelectorAll('[data-avc]').forEach(b => b.onclick = () => openPay(byId(b.dataset.avc), b.dataset.comp));
+}
+
 /* ========================= view: mês ========================= */
 function renderMes() {
   const list = txOfMonth(state.ym);
@@ -488,6 +556,8 @@ function renderMes() {
   /* compras no cartão aparecem no bloco Cartões, não na lista de pendentes */
   const pend = list.filter(x => !isDone(x) && !(isCard(x.acct) && (x.kind === 'out' || x.kind === 'in')))
     .sort((a, b) => a.date.localeCompare(b.date));
+  /* o que já foi baixado no mês, do mais recente para o mais antigo */
+  const feitos = list.filter(isDone).sort((a, b) => b.date.localeCompare(a.date) || b.updatedAt - a.updatedAt);
 
   const res = reservaInfo(state.ym);
   const orcIn = t.in + t.planIn, orcOut = t.out + t.planOut;
@@ -505,7 +575,7 @@ function renderMes() {
         <div class="track"><i style="width:${pctBar(res.gasto, res.cents)}%" class="${res.estouro ? 'over' : ''}"></i></div>
         <div class="sub">gasto ${money(res.gasto)} de ${money(res.cents)}${res.abatido ? ` · ${money(res.abatido)} abatidos na planilha` : ''}${res.usado ? ` · ${money(res.usado)} em lançamentos` : ''}</div>
       </div></div>
-      <p class="note">Lançamentos marcados "abate das outras despesas" consomem a reserva, na conta ou no cartão. A projeção desconta só o que ainda resta.</p>
+      <p class="note">Toda despesa nova abate da reserva do mês em que cai (no cartão, o mês em que a fatura vence), a não ser que você marque "Não" no lançamento ou na categoria. A projeção desconta só o que ainda resta.</p>
     </div>` : '';
 
   const cardHTML = cards().map(a => {
@@ -515,7 +585,8 @@ function renderMes() {
     const pago = faturaPaga(a, comp);
     if (!orc && !pago) return '';
     const aberto = orc - pago;
-    const st = pago >= orc && orc > 0 ? 'paga' : pago ? `pago ${bare(pago)}` : `vence ${dayOf(venceISO(a, comp))}/${venceYM(a, comp).slice(5, 7)}`;
+    const venc = venceISO(a, comp);
+    const st = pago >= orc && orc > 0 ? 'paga' : (venc < todayISO() && aberto > 0 ? `<b style="color:var(--out)">vencida em ${fmtD(venc).slice(0, 5)}</b>` : `vence ${fmtD(venc).slice(0, 5)}`) + (pago && pago < orc ? ` · pago ${bare(pago)}` : '');
     return `<div class="row">
       <button class="mid" data-cardym="${a.id}" style="text-align:left;background:none">
         <span class="t1" style="display:block">${esc(a.name)}</span>
@@ -540,6 +611,7 @@ function renderMes() {
   }
 
   $('#v-mes').innerHTML = `
+    ${avisosHTML()}
     <div class="card hero">
       <div class="lbl">Realizado em ${ymLabel(state.ym)}</div>
       <div class="big num ${t.net < 0 ? 'neg' : 'pos'}">${money(t.net)}</div>
@@ -564,9 +636,14 @@ function renderMes() {
     </div>
 
     ${pend.length ? `<div class="sect">
-      <div class="sect-h"><h2>A acontecer</h2><span class="link">${pend.length}</span></div>
-      <div class="rows" id="pend">${pend.slice(0, 8).map(rowTx).join('')}</div>
+      <div class="sect-h"><h2>A acontecer</h2><button class="link" data-ver="plan">${pend.length > 8 ? 'ver todos os ' + pend.length : pend.length}</button></div>
+      <div class="rows" id="pend">${pend.slice(0, 8).map(rowTxD).join('')}</div>
       <p class="note">Toque no círculo à esquerda para baixar. Se o valor for diferente, o orçado se ajusta.</p>
+    </div>` : ''}
+
+    ${feitos.length ? `<div class="sect">
+      <div class="sect-h"><h2>Já aconteceu</h2><button class="link" data-ver="done">${feitos.length > 8 ? 'ver todos os ' + feitos.length : feitos.length}</button></div>
+      <div class="rows">${feitos.slice(0, 8).map(rowTxD).join('')}</div>
     </div>` : ''}
 
     ${cardHTML ? `<div class="sect">
@@ -596,6 +673,8 @@ function renderMes() {
     state.q = acctName(b.dataset.cardym); state.filtro = 'todos'; go('extrato');
   });
   $('#res-edit')?.addEventListener('click', () => editReservaMes(state.ym));
+  $('#v-mes').querySelectorAll('[data-ver]').forEach(b => b.onclick = () => { state.filtro = b.dataset.ver; state.selDay = 0; go('extrato'); });
+  wireAvisos($('#v-mes'));
   $('#obra-open')?.addEventListener('click', () => openObra(obra));
   wireRows($('#v-mes'));
 }
@@ -813,7 +892,7 @@ function renderAjustes() {
           <div><div class="k">Senha</div><div class="d">a mesma nos dois celulares</div></div>
           <span class="v">${CFG.pass ? '••••••••' : 'definir'}</span></button>
         <button class="set-row" id="s-share">
-          <div><div class="k">Compartilhar com outro celular</div><div class="d">QR code: abre o app já ligado a este script</div></div>
+          <div><div class="k">Compartilhar</div><div class="d">${CFG.book ? 'QR code para outro celular usar este orçamento' : 'QR code: mesmo orçamento, ou um separado para amigos'}</div></div>
           <span class="v">abrir</span></button>
         <button class="set-row" id="s-device">
           <div><div class="k">Nome deste aparelho</div><div class="d">só para você se localizar</div></div>
@@ -870,6 +949,7 @@ function renderAjustes() {
         <div><div class="k">Registros guardados</div><div class="d">lançamentos, contas, categorias</div></div>
         <span class="v">${Object.keys(DB.recs).length}</span></div></div>
       <div style="margin-top:9px">
+        <button class="btn" id="s-xlsx">Exportar para Excel</button>
         <button class="btn ghost" id="s-export">Baixar cópia em JSON</button>
         <button class="btn ghost" id="s-import">Restaurar de um arquivo</button>
         <button class="btn danger" id="s-wipe">Apagar tudo deste aparelho</button>
@@ -889,7 +969,7 @@ function renderAjustes() {
   });
   $('#s-pass').onclick = () => askText('Senha de sincronização', CFG.pass,
     'exatamente a mesma do script', v => { CFG.pass = v.trim(); saveCfg(); renderAjustes(); });
-  $('#s-share').onclick = openShare;
+  $('#s-share').onclick = () => openShare();
   $('#s-device').onclick = () => askText('Nome deste aparelho', CFG.deviceName,
     'ex.: Celular do Filipe', v => { CFG.deviceName = v.trim() || 'Celular'; saveCfg(); renderAjustes(); });
   $('#s-auto').onclick = () => { CFG.autoSync = !CFG.autoSync; saveCfg(); renderAjustes(); };
@@ -924,6 +1004,7 @@ function renderAjustes() {
   $('#s-cats-out').onclick = () => openCats('out');
   $('#s-cats-in').onclick = () => openCats('in');
   $('#s-export').onclick = doExport;
+  $('#s-xlsx').onclick = doExportXlsx;
   $('#s-import').onclick = doImport;
   $('#s-wipe').onclick = () => {
     if (confirm('Apagar todos os dados deste aparelho?')) {
@@ -976,10 +1057,10 @@ function askChoice(title, msg, opts) {
 }
 
 /* ========================= lançar / editar ========================= */
-let draft = null, draftRepeat = 1;
+let draft = null, draftRepeat = 1, draftMode = 'one', draftParc = { n: 1, of: 2 };
 
 function openEntry(existing) {
-  draftRepeat = 1;
+  draftRepeat = 1; draftMode = 'one'; draftParc = { n: 1, of: 2 };
   draft = existing ? { ...existing } : {
     id: null, t: 'tx', kind: 'out', cents: 0, date: todayISO(), status: 'plan',
     cat: cats('out')[0]?.id || '', acct: banks()[0]?.id || accts()[0]?.id || '',
@@ -987,13 +1068,31 @@ function openEntry(existing) {
   };
   if (existing) draft.parts = (existing.parts || []).map(p => ({ ...p }));
   if (!existing) {
-    draft.res = !!byId(draft.cat)?.res;
+    /* toda despesa nova abate da reserva, a não ser que a categoria diga que não */
+    draft.res = resPadrao(draft.cat);
     if (state.selDay) draft.date = dateIn(state.ym, state.selDay);
     else if (ymOf(todayISO()) !== state.ym) draft.date = dateIn(state.ym, 1);
     /* no mês corrente o normal é lançar o que já aconteceu */
     if (ymOf(draft.date) === ymOf(todayISO()) && draft.date <= todayISO()) draft.status = 'done';
   }
   existing ? stepDetails(true) : stepAmount();
+}
+
+const resPadrao = catId => byId(catId)?.res !== false;
+
+/* parcelas que o lançamento cria: da atual até a última, uma por mês */
+function parcPlano(d, p) {
+  const n = clamp(p.n | 0, 1, 360), of = clamp(p.of | 0, n, 360);
+  const base = ymOf(d.date), dia = dayOf(d.date);
+  const datas = []; for (let k = 0; k <= of - n; k++) datas.push(dateIn(shiftYM(base, k), dia));
+  return { n, of, datas };
+}
+function parcResumo(d, p) {
+  const { n, of, datas } = parcPlano(d, p);
+  const ult = datas[datas.length - 1];
+  const a = byId(d.acct);
+  const quando = isCard(d.acct) && d.kind === 'out' ? `última ${faturaTexto(a, ult)}` : `${d.kind === 'in' ? 'último recebimento' : 'última parcela'} em ${fmtD(ult)}`;
+  return `${datas.length} parcela${datas.length > 1 ? 's' : ''} (${n}/${of} até ${of}/${of}) · ${quando} · total ${money(d.cents * datas.length)}`;
 }
 
 const fmtCents = c => (c / 100).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -1059,6 +1158,14 @@ function stepDetails(isEdit) {
       </button>
       ${draft.planCents && draft.planCents !== draft.cents ? `<p class="note" style="text-align:center;margin:-6px 0 10px">Previsto era ${money(draft.planCents)}.</p>` : ''}
 
+      <div class="field"><label>${draft.kind === 'in' ? 'Data do recebimento' : isX ? 'Data' : 'Data da compra ou do pagamento'}</label>
+        <div class="datebar"><input type="date" id="f-date" value="${draft.date}">
+          <button class="chip sm" data-dq="0" aria-pressed="${draft.date === todayISO()}">Hoje</button>
+          <button class="chip sm" data-dq="-1" aria-pressed="${draft.date === isoAdd(todayISO(), -1)}">Ontem</button></div>
+        ${!isX && isCard(draft.acct) ? `<p class="hint">${draft.fatYM && isEdit ? 'Fatura fixada na importação: ' + faturaTexto(byId(draft.acct), draft.date, draft.fatYM) : 'Esta compra ' + faturaTexto(byId(draft.acct), draft.date)} · orçamento de ${ymShort(bm(draft))}.</p>` : ''}
+        ${draft.parcOf ? `<p class="hint">Parcela ${draft.parcN} de ${draft.parcOf}.</p>` : ''}
+      </div>
+
       ${isX ? '' : `<div class="field"><label>O que compõe este valor <span style="font-weight:400;color:var(--faint)">(opcional)</span></label>
         <div class="parts" id="parts">${parts.map((p, i) => `<div class="part">
           <input data-pn="${i}" value="${esc(p.note || '')}" placeholder="item ${i + 1}">
@@ -1099,17 +1206,26 @@ function stepDetails(isEdit) {
         <div class="chips" id="whochips">${CFG.people.map(p =>
       `<button class="chip sm" data-who="${esc(p)}" aria-pressed="${draft.who === p}">${esc(p)}</button>`).join('')}</div></div>
 
-      <div class="grid2">
-        <div class="field"><label>Data</label><input type="date" id="f-date" value="${draft.date}"></div>
-        <div class="field"><label>Observação</label><input id="f-note" value="${esc(draft.note || '')}" placeholder="opcional"></div>
-      </div>
+      <div class="field"><label>Observação</label><input id="f-note" value="${esc(draft.note || '')}" placeholder="opcional"></div>
 
-      ${isEdit ? '' : `<div class="field"><label>Repetir todo mês</label>
-        <div class="chips" id="repchips">${[1, 3, 6, 12, HORIZONTE].filter((v, i, a) => a.indexOf(v) === i).map(n =>
-        `<button class="chip sm" data-rep="${n}" aria-pressed="${draftRepeat === n}">${n === 1 ? 'não' : n + '×'}</button>`).join('')}</div>
-        <p class="note">Cria um lançamento previsto por mês, na mesma data. Depois dá para editar só um deles.</p></div>`}
+      ${isEdit || isX ? '' : `<div class="field"><label>Repetição</label>
+        <div class="seg" id="repmode">
+          <button data-m="one" aria-pressed="${draftMode === 'one'}">Uma vez</button>
+          <button data-m="rep" aria-pressed="${draftMode === 'rep'}">Todo mês</button>
+          <button data-m="parc" aria-pressed="${draftMode === 'parc'}">Parcelado</button></div>
+        ${draftMode === 'rep' ? `<div class="chips" id="repchips">${[3, 6, 12, 24].map(n =>
+          `<button class="chip sm" data-rep="${n}" aria-pressed="${draftRepeat === n}">${n}×</button>`).join('')}</div>
+          <p class="note">Cria um lançamento previsto por mês, na mesma data. Depois dá para editar só um deles.</p>` : ''}
+        ${draftMode === 'parc' ? `<div class="parc">
+            <input id="pc-n" type="number" inputmode="numeric" min="1" value="${draftParc.n}" aria-label="Parcela atual">
+            <span>de</span>
+            <input id="pc-of" type="number" inputmode="numeric" min="1" value="${draftParc.of}" aria-label="Total de parcelas"></div>
+          <p class="hint" id="pc-res">${parcResumo(draft, draftParc)}</p>
+          <p class="note">O valor é o de cada ${draft.kind === 'in' ? 'recebimento' : 'parcela'}, e a data é a da parcela atual. As próximas caem uma por mês.</p>` : ''}
+      </div>`}
 
-      <button class="btn" id="save">${isEdit ? 'Salvar' : draftRepeat > 1 ? `Criar ${draftRepeat} lançamentos` : 'Salvar lançamento'}</button>
+      <button class="btn" id="save">${isEdit ? 'Salvar' : draftMode === 'rep' ? `Criar ${draftRepeat} lançamentos`
+        : draftMode === 'parc' ? 'Criar parcelas' : 'Salvar lançamento'}</button>
       ${draft.id ? '<button class="btn danger" id="del">Excluir</button>' : ''}
       <div style="height:8px"></div>`,
     after: () => {
@@ -1119,7 +1235,7 @@ function stepDetails(isEdit) {
       });
       $('#catchips')?.querySelectorAll('[data-cat]').forEach(b => b.onclick = () => {
         draft.cat = b.dataset.cat;
-        if (!isEdit) draft.res = !!byId(draft.cat)?.res;
+        if (!isEdit) draft.res = resPadrao(draft.cat);
         readFields(); stepDetails(isEdit);
       });
       $('#resseg')?.querySelectorAll('[data-r]').forEach(b => b.onclick = () => {
@@ -1160,9 +1276,25 @@ function stepDetails(isEdit) {
       $('#whochips').querySelectorAll('[data-who]').forEach(b => b.onclick = () => {
         draft.who = b.dataset.who; readFields(); stepDetails(isEdit);
       });
+      $('#repmode')?.querySelectorAll('[data-m]').forEach(b => b.onclick = () => {
+        readFields(); draftMode = b.dataset.m;
+        draftRepeat = draftMode === 'rep' ? (draftRepeat > 1 ? draftRepeat : 12) : 1;
+        stepDetails(isEdit);
+      });
       $('#repchips')?.querySelectorAll('[data-rep]').forEach(b => b.onclick = () => {
         draftRepeat = +b.dataset.rep; readFields(); stepDetails(isEdit);
       });
+      ['#pc-n', '#pc-of'].forEach(s => $(s)?.addEventListener('input', () => {
+        readFields(); $('#pc-res').textContent = parcResumo(draft, draftParc);
+      }));
+      /* data: atalhos e troca; num lançamento novo, data até hoje já nasce como feito */
+      const setDate = iso => {
+        readFields(); draft.date = iso;
+        if (!isEdit) draft.status = iso <= todayISO() ? 'done' : 'plan';
+        stepDetails(isEdit);
+      };
+      $('#sh-body').querySelectorAll('[data-dq]').forEach(b => b.onclick = () => setDate(isoAdd(todayISO(), +b.dataset.dq)));
+      $('#f-date').onchange = () => { if ($('#f-date').value) setDate($('#f-date').value); };
       $('#save').onclick = saveDraft;
       $('#del')?.addEventListener('click', delDraft);
     }
@@ -1171,6 +1303,9 @@ function stepDetails(isEdit) {
   function readFields() {
     const d = $('#f-date'); if (d) draft.date = d.value || draft.date;
     const n = $('#f-note'); if (n) draft.note = n.value.trim();
+    const pn = $('#pc-n'), po = $('#pc-of');
+    if (pn) draftParc.n = Math.max(1, +pn.value || 1);
+    if (po) draftParc.of = Math.max(draftParc.n, +po.value || draftParc.n);
     (draft.parts || []).forEach((p, i) => {
       const pn = $(`[data-pn="${i}"]`), pv = $(`[data-pv="${i}"]`);
       if (pn) p.note = pn.value.trim();
@@ -1192,7 +1327,27 @@ function stepDetails(isEdit) {
     if (draft.kind === 'xfer' && !draft.to) return toast('Escolha a conta de destino.');
     if (draft.kind !== 'xfer' && !draft.cat) return toast('Escolha uma categoria.');
 
-    if (!draft.id && draftRepeat > 1) {
+    /* compra no cartão: mudou a data ou o cartão, a fatura volta a ser calculada pelo dia que vira */
+    if (draft.id && draft.fatYM) {
+      const old = byId(draft.id);
+      if (old && (old.date !== draft.date || old.acct !== draft.acct)) delete draft.fatYM;
+    }
+
+    if (!draft.id && draftMode === 'parc') {
+      const { n, of, datas } = parcPlano(draft, draftParc);
+      const serie = uid();
+      const cartao = isCard(draft.acct);
+      const lote = datas.map((date, k) => ({
+        ...draft, id: null, serie, date, parcN: n + k, parcOf: of,
+        parts: (draft.parts || []).map(p => ({ ...p, id: uid() })),
+        /* no cartão a compra já aconteceu: as parcelas seguintes só caem nas próximas faturas */
+        status: k === 0 || cartao ? draft.status : 'plan'
+      }));
+      putMany(lote); closeSheet(); render();
+      return toast(`${lote.length} parcela${lote.length > 1 ? 's' : ''} criada${lote.length > 1 ? 's' : ''}; a última em ${fmtD(datas[datas.length - 1])}.`);
+    }
+
+    if (!draft.id && draftMode === 'rep' && draftRepeat > 1) {
       const serie = uid();
       const dia = dayOf(draft.date), base = ymOf(draft.date);
       const lote = [];
@@ -1331,14 +1486,23 @@ function openAcct(a) {
   function paint() {
     $('#a-extra').innerHTML = d.kind === 'cartao'
       ? `<div class="grid2">
-          <div class="field"><label>Fecha dia</label><input id="a-close" type="number" min="1" max="31" value="${d.closeDay || 28}"></div>
-          <div class="field"><label>Vence dia</label><input id="a-due" type="number" min="1" max="31" value="${d.dueDay || 5}"></div>
+          <div class="field"><label>Dia que vira</label><input id="a-close" type="number" inputmode="numeric" min="1" max="31" value="${d.closeDay || 28}"></div>
+          <div class="field"><label>Dia do pagamento</label><input id="a-due" type="number" inputmode="numeric" min="1" max="31" value="${d.dueDay || 5}"></div>
         </div>
+        <p class="hint" id="a-prev"></p>
+        <p class="note" style="margin-top:2px">Compra até o dia que vira entra na fatura aberta. Depois dele, vai para a fatura seguinte.</p>
         <div class="field"><label>Limite (R$)</label>
           <input id="a-limit" type="text" inputmode="decimal" value="${d.limitCents ? (d.limitCents / 100).toFixed(2).replace('.', ',') : ''}" placeholder="opcional"></div>`
       : `<div class="field"><label>Saldo inicial (R$)</label>
           <input id="a-open" type="text" inputmode="decimal" value="${d.openCents ? (d.openCents / 100).toFixed(2).replace('.', ',') : ''}" placeholder="0,00">
           <p class="note">O saldo é este valor mais o que já entrou e menos o que já saiu.</p></div>`;
+    if (d.kind === 'cartao') {
+      const prev = () => {
+        const fake = { closeDay: clamp(+$('#a-close').value || 28, 1, 31), dueDay: clamp(+$('#a-due').value || 5, 1, 31) };
+        $('#a-prev').textContent = 'Compra hoje: ' + faturaTexto(fake, todayISO()) + '.';
+      };
+      $('#a-close').oninput = prev; $('#a-due').oninput = prev; prev();
+    }
   }
   function save() {
     d.name = $('#a-name').value.trim();
@@ -1382,14 +1546,14 @@ function editCat(c, kind) {
         <input id="c-bud" type="text" inputmode="decimal" value="${c.budgetCents ? (c.budgetCents / 100).toFixed(2).replace('.', ',') : ''}" placeholder="sem limite"></div>
         <div class="field"><label>Lançamentos novos desta categoria</label>
           <div class="seg" id="c-res">
-            <button data-r="0" aria-pressed="${!c.res}">Não abatem</button>
-            <button data-r="1" aria-pressed="${!!c.res}">Abatem das outras despesas</button></div></div>` : ''}
+            <button data-r="0" aria-pressed="${c.res === false}">Não abatem</button>
+            <button data-r="1" aria-pressed="${c.res !== false}">Abatem da reserva (padrão)</button></div></div>` : ''}
       <button class="btn" id="c-save">Salvar</button>
       <button class="btn danger" id="c-del">Remover</button><div style="height:8px"></div>`,
     after: () => {
       $('#c-res')?.querySelectorAll('[data-r]').forEach(b => b.onclick = () => {
         c._res = b.dataset.r === '1';
-        $('#c-res').querySelectorAll('[data-r]').forEach(x => x.setAttribute('aria-pressed', (x.dataset.r === '1') === c._res));
+        $('#c-res').querySelectorAll('[data-r]').forEach(x => x.setAttribute('aria-pressed', String((x.dataset.r === '1') === c._res)));
       });
       $('#c-save').onclick = save;
       $('#c-del').onclick = () => {
@@ -1422,6 +1586,99 @@ function doExport() {
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 4000);
 }
+/* Excel: uma aba por assunto, com valores em número e datas de verdade,
+   prontos para filtro e tabela dinâmica */
+function planilhaExcel() {
+  const R = c => Math.round(c) / 100;
+  const TIPO = { in: 'Receita', out: 'Despesa', xfer: 'Transferência', pay: 'Pagamento de fatura' };
+  const lista = txs().slice().sort((a, b) => a.date.localeCompare(b.date) || a.updatedAt - b.updatedAt);
+
+  const lanc = lista.map(t => {
+    const a = byId(t.acct), card = isCard(t.acct) && (t.kind === 'out' || t.kind === 'in');
+    const efeito = t.kind === 'in' ? t.cents : t.kind === 'out' ? -t.cents : 0;
+    return [t.date, bm(t), TIPO[t.kind] || t.kind, isDone(t) ? 'Realizado' : 'Previsto',
+      t.kind === 'pay' || t.kind === 'xfer' ? '' : catName(t.cat), acctName(t.acct), t.to ? acctName(t.to) : '',
+      R(t.cents), R(efeito), t.planCents ? R(t.planCents) : '', t.who || '', t.note || '',
+      t.parcOf ? `${t.parcN}/${t.parcOf}` : '', t.kind === 'out' ? (t.res ? 'Sim' : 'Não') : '',
+      card ? venceISO(a, txFat(a, t)) : t.kind === 'pay' ? venceISO(byId(t.to) || {}, t.faturaYM || ymOf(t.date)) : '',
+      (t.parts || []).filter(p => p.cents).map(p => `${p.note || 'item'} ${fmtCents(p.cents)}`).join('; ')];
+  });
+
+  const meses = [...new Set(lista.map(bm))].sort();
+  const resumo = meses.map(ym => {
+    const t = totals(txOfMonth(ym)), r = reservaInfo(ym);
+    const sobra = (t.in + t.planIn) - (t.out + t.planOut) - (r?.restante || 0);
+    const fm = fluxoMensais(ym);
+    return [ym, R(t.in + t.planIn), R(t.in), R(t.out + t.planOut), R(t.out),
+      r ? R(r.cents) : '', r ? R(r.gasto) : '', r ? R(r.restante) : '', R(sobra), R(t.net), fm === null ? '' : R(fm)];
+  });
+
+  const porCat = [];
+  for (const ym of meses) {
+    const acc = {};
+    for (const t of txOfMonth(ym)) {
+      if (t.kind !== 'in' && t.kind !== 'out') continue;
+      const k = t.kind + '|' + t.cat;
+      (acc[k] ||= { kind: t.kind, cat: t.cat, orc: 0, real: 0 });
+      acc[k].orc += t.cents; if (isDone(t)) acc[k].real += t.cents;
+    }
+    Object.values(acc).sort((a, b) => a.kind.localeCompare(b.kind) || b.orc - a.orc).forEach(x =>
+      porCat.push([ym, TIPO[x.kind], catName(x.cat), R(x.orc), R(x.real), R(x.orc - x.real), byId(x.cat)?.budgetCents ? R(byId(x.cat).budgetCents) : '']));
+  }
+
+  const fat = [];
+  for (const a of cards()) {
+    const comps = new Set();
+    for (const t of txs()) {
+      if (t.acct === a.id && (t.kind === 'out' || t.kind === 'in')) comps.add(txFat(a, t));
+      if (t.kind === 'pay' && t.to === a.id && t.faturaYM) comps.add(t.faturaYM);
+    }
+    [...comps].sort().forEach(c => {
+      const orc = faturaTotal(a, c, false), pago = faturaPaga(a, c);
+      fat.push([a.name, c, venceISO(a, c), R(orc), R(faturaTotal(a, c, true)), R(pago), R(orc - pago)]);
+    });
+  }
+
+  const contas = accts().map(a => a.kind === 'cartao'
+    ? [a.name, 'Cartão de crédito', '', a.closeDay || '', a.dueDay || '', a.limitCents ? R(a.limitCents) : '']
+    : [a.name, 'Conta', R(acctBalance(a.id)), '', '', '']);
+
+  return [
+    { name: 'Lançamentos', rows: lanc, cols: [
+      { h: 'Data', t: 'd', w: 11 }, { h: 'Mês do orçamento', t: 's', w: 12 }, { h: 'Tipo', t: 's', w: 13 },
+      { h: 'Situação', t: 's', w: 10 }, { h: 'Categoria', t: 's', w: 20 }, { h: 'Conta ou cartão', t: 's', w: 20 },
+      { h: 'Destino', t: 's', w: 16 }, { h: 'Valor', t: 'm', w: 12 }, { h: 'Efeito no orçamento', t: 'm', w: 12 },
+      { h: 'Previsto antes da baixa', t: 'm', w: 12 }, { h: 'Quem', t: 's', w: 10 }, { h: 'Observação', t: 's', w: 30 },
+      { h: 'Parcela', t: 's', w: 8 }, { h: 'Abate da reserva', t: 's', w: 9 }, { h: 'Vencimento da fatura', t: 'd', w: 11 },
+      { h: 'Itens que compõem', t: 's', w: 40 }] },
+    { name: 'Resumo mensal', rows: resumo, cols: [
+      { h: 'Mês', t: 's', w: 9 }, { h: 'Receitas orçadas', t: 'm' }, { h: 'Receitas realizadas', t: 'm' },
+      { h: 'Despesas orçadas', t: 'm' }, { h: 'Despesas realizadas', t: 'm' }, { h: 'Reserva do mês', t: 'm' },
+      { h: 'Reserva usada', t: 'm' }, { h: 'Reserva restante', t: 'm' }, { h: 'Sobra para guardar', t: 'm' },
+      { h: 'Resultado realizado', t: 'm' }, { h: 'Fluxo + mensais', t: 'm' }] },
+    { name: 'Categorias por mês', rows: porCat, cols: [
+      { h: 'Mês', t: 's', w: 9 }, { h: 'Tipo', t: 's', w: 9 }, { h: 'Categoria', t: 's', w: 22 },
+      { h: 'Orçado', t: 'm' }, { h: 'Realizado', t: 'm' }, { h: 'Falta', t: 'm' }, { h: 'Limite da categoria', t: 'm' }] },
+    { name: 'Faturas', rows: fat, cols: [
+      { h: 'Cartão', t: 's', w: 20 }, { h: 'Competência', t: 's', w: 11 }, { h: 'Vencimento', t: 'd', w: 11 },
+      { h: 'Orçado', t: 'm' }, { h: 'Realizado', t: 'm' }, { h: 'Pago', t: 'm' }, { h: 'Em aberto', t: 'm' }] },
+    { name: 'Contas', rows: contas, cols: [
+      { h: 'Nome', t: 's', w: 22 }, { h: 'Tipo', t: 's', w: 16 }, { h: 'Saldo realizado', t: 'm' },
+      { h: 'Dia que vira', t: 'i', w: 10 }, { h: 'Dia do pagamento', t: 'i', w: 10 }, { h: 'Limite', t: 'm' }] }
+  ];
+}
+function doExportXlsx() {
+  try {
+    const blob = xlsxBlob(planilhaExcel());
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `caderneta-${todayISO()}.xlsx`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    toast('Planilha gerada.');
+  } catch (e) { console.error(e); toast('Não consegui gerar a planilha.'); }
+}
+
 function doImport() {
   const i = document.createElement('input');
   i.type = 'file'; i.accept = 'application/json,.json';
@@ -1488,51 +1745,148 @@ const SCRIPT_RE = /^https:\/\/script\.google(usercontent)?\.com\//;
 const b64e = s => btoa(String.fromCharCode(...new TextEncoder().encode(s))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const b64d = s => new TextDecoder().decode(Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0)));
 
+/* Convite: { u: script, b: orçamento (vazio = principal), w: pessoa, p: pessoas, nb: orçamento novo } */
+const BOOK_RE = /^[a-f0-9]{32}$/;
+const appURL = () => location.origin + location.pathname;
+const linkDe = inv => appURL() + '#c=' + b64e(JSON.stringify(inv));
 function inviteLink(who) {
-  return location.origin + location.pathname + '#c=' + b64e(JSON.stringify({ u: CFG.scriptUrl, w: who, p: CFG.people }));
+  return linkDe({ u: CFG.scriptUrl, w: who, p: CFG.people, ...(CFG.book ? { b: CFG.book } : {}) });
 }
-function openShare() {
+const bookLink = book => linkDe({ u: CFG.scriptUrl, b: book, nb: 1 });
+
+/* chamada direta ao script (ações do dono) */
+async function scriptCall(body) {
+  const res = await fetch(CFG.scriptUrl, {
+    method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({ pass: CFG.pass, since: 9e15, ...body })
+  });
+  if (!res.ok) throw new Error('o servidor respondeu ' + res.status);
+  const j = await res.json();
+  if (!j.ok) throw new Error(j.error === 'senha invalida' ? 'Senha errada.' : j.error || 'erro no servidor');
+  return j;
+}
+const SCRIPT_VELHO = 'O script do Google ainda é a versão antiga. Atualize o Code.gs para criar orçamentos separados.';
+
+function qrInto(sel, url) {
+  const qr = qrcode(0, 'M'); qr.addData(url); qr.make();
+  $(sel).innerHTML = qr.createSvgTag({ cellSize: 4, margin: 4, scalable: true });
+}
+const QR_BOX = '<div id="qr" style="background:#fff;border-radius:14px;padding:10px;max-width:290px;margin:0 auto 12px"></div>';
+async function enviarLink(url) {
+  try {
+    if (navigator.share) await navigator.share({ title: 'Caderneta', url });
+    else { await navigator.clipboard.writeText(url); toast('Link copiado.'); }
+  } catch (e) { /* cancelado */ }
+}
+
+function openShare(modo = 'mesmo') {
   if (!CFG.scriptUrl) return toast('Defina o endereço do script antes de compartilhar.');
+  const dono = !CFG.book;
   let who = CFG.people.find(p => p !== CFG.who) || CFG.who;
-  const paint = () => {
-    const qr = qrcode(0, 'M'); qr.addData(inviteLink(who)); qr.make();
-    $('#qr').innerHTML = qr.createSvgTag({ cellSize: 4, margin: 4, scalable: true });
-    $('#qr-who').querySelectorAll('[data-w]').forEach(b => b.setAttribute('aria-pressed', b.dataset.w === who));
-  };
+  const abas = dono ? `<div class="seg" id="sh-modo">
+      <button data-m="mesmo" aria-pressed="${modo === 'mesmo'}">Mesmo orçamento</button>
+      <button data-m="novo" aria-pressed="${modo === 'novo'}">Orçamento separado</button></div>` : '';
+  const mesmo = `<p class="note" style="margin:0 2px 10px;font-size:12.5px">Para quem divide este orçamento com você. Aponte a câmera do outro celular para o código:
+        o app abre já ligado aos mesmos dados e lá só falta digitar a senha uma vez.</p>
+      <div class="seg" id="qr-who">${CFG.people.map(p => `<button data-w="${esc(p)}">Para ${esc(p)}</button>`).join('')}</div>
+      ${QR_BOX}
+      <button class="btn ghost" id="qr-copy">${navigator.share ? 'Enviar o link' : 'Copiar o link'}</button>
+      <p class="note">A senha não vai no código nem no link. Passe a senha pessoalmente, não por mensagem.</p>`;
+  const novo = `<p class="note" style="margin:0 2px 10px;font-size:12.5px">Para amigos e família usarem a Caderneta com um orçamento só deles.
+        Cada convite cria um orçamento vazio, com arquivo próprio no seu Google Drive. A pessoa escolhe a própria senha no primeiro acesso;
+        a sua senha não abre o orçamento dela, nem a dela abre o seu.</p>
+      <div class="field"><label>Para quem (só para você lembrar)</label><input id="nb-label" placeholder="ex.: Ana e Pedro"></div>
+      <button class="btn" id="nb-gerar">Gerar convite</button>
+      <div id="nb-out" style="margin-top:12px"></div>
+      <button class="btn ghost" id="nb-lista" style="margin-top:8px">Ver orçamentos já criados</button>`;
   openSheet({
     title: 'Compartilhar', left: 'Fechar',
-    html: `<p class="note" style="margin:0 2px 10px;font-size:12.5px">Aponte a câmera do outro celular para o código.
-        O app abre já ligado aos mesmos dados; lá só falta digitar a senha uma vez.</p>
-      <div class="seg" id="qr-who">${CFG.people.map(p => `<button data-w="${esc(p)}">Para ${esc(p)}</button>`).join('')}</div>
-      <div id="qr" style="background:#fff;border-radius:14px;padding:10px;max-width:290px;margin:0 auto 12px"></div>
-      <button class="btn ghost" id="qr-copy">${navigator.share ? 'Enviar o link' : 'Copiar o link'}</button>
-      <p class="note">A senha não vai no código nem no link. Passe a senha pessoalmente, não por mensagem.</p>
-      <div style="height:6px"></div>`,
+    html: `${abas}${modo === 'novo' && dono ? novo : mesmo}<div style="height:6px"></div>`,
     after: () => {
+      $('#sh-modo')?.querySelectorAll('[data-m]').forEach(b => b.onclick = () => openShare(b.dataset.m));
+      if (modo === 'novo' && dono) {
+        $('#nb-lista').onclick = openBooks;
+        $('#nb-gerar').onclick = async () => {
+          const btn = $('#nb-gerar'); btn.disabled = true; btn.textContent = 'Gerando…';
+          try {
+            const j = await scriptCall({ action: 'newbook', label: $('#nb-label').value.trim() });
+            if (!j.book) throw new Error(SCRIPT_VELHO);
+            mostrarConvite(j.book, $('#nb-label').value.trim());
+          } catch (e) { toast(String(e.message || e).slice(0, 120)); btn.disabled = false; btn.textContent = 'Gerar convite'; }
+        };
+        return;
+      }
+      const paint = () => {
+        qrInto('#qr', inviteLink(who));
+        $('#qr-who').querySelectorAll('[data-w]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.w === who)));
+      };
       paint();
       $('#qr-who').querySelectorAll('[data-w]').forEach(b => b.onclick = () => { who = b.dataset.w; paint(); });
-      $('#qr-copy').onclick = async () => {
-        const url = inviteLink(who);
-        try {
-          if (navigator.share) await navigator.share({ title: 'Caderneta', url });
-          else { await navigator.clipboard.writeText(url); toast('Link copiado.'); }
-        } catch (e) { /* cancelado */ }
-      };
+      $('#qr-copy').onclick = () => enviarLink(inviteLink(who));
     }
   });
 }
-/* chegou por um convite: liga o script, escolhe a pessoa e pede a senha */
+function mostrarConvite(book, label) {
+  openSheet({
+    title: label ? `Convite · ${label}` : 'Convite', left: 'Voltar', onLeft: () => openShare('novo'),
+    html: `<p class="note" style="margin:0 2px 10px;font-size:12.5px">A pessoa aponta a câmera para o código, escolhe o nome e cria a senha dela.
+        O mesmo código serve para quem for dividir esse orçamento com ela, usando a mesma senha.</p>
+      ${QR_BOX}
+      <button class="btn ghost" id="qr-copy">${navigator.share ? 'Enviar o link' : 'Copiar o link'}</button>
+      <p class="note">O convite vale até você remover o orçamento em Ajustes › Compartilhar › Ver orçamentos já criados.</p>
+      <div style="height:6px"></div>`,
+    after: () => { qrInto('#qr', bookLink(book)); $('#qr-copy').onclick = () => enviarLink(bookLink(book)); }
+  });
+}
+async function openBooks() {
+  openSheet({ title: 'Orçamentos separados', left: 'Voltar', onLeft: () => openShare('novo'), html: '<p class="note">Carregando…</p>' });
+  let list;
+  try {
+    const j = await scriptCall({ action: 'books' });
+    if (!Array.isArray(j.books)) throw new Error(SCRIPT_VELHO);
+    list = j.books;
+  } catch (e) { $('#sh-body').innerHTML = `<p class="note">${esc(String(e.message || e))}</p>`; return; }
+  const quando = iso => iso ? fmtD(iso.slice(0, 10)) : '';
+  $('#sh-body').innerHTML = list.length ? `<div class="rows">${list.map(b => `
+      <div class="set-row"><div><div class="k">${esc(b.label || 'sem nome')}</div>
+        <div class="d">criado ${quando(b.created)} · ${b.claimed ? `em uso${b.last ? ', último acesso ' + quando(b.last) : ''}` : 'aguardando o primeiro acesso'}</div></div>
+        <span style="display:flex;gap:6px"><button class="chip sm" data-qr="${b.book}" data-l="${esc(b.label || '')}">QR</button>
+        <button class="chip sm" data-del="${b.book}" data-l="${esc(b.label || 'sem nome')}">Remover</button></span></div>`).join('')}</div>
+      <p class="note">Remover apaga o convite e manda o arquivo do orçamento para a lixeira do seu Drive (fica lá por 30 dias).</p>`
+    : '<div class="empty"><div class="e2">Nenhum orçamento separado criado ainda.</div></div>';
+  $('#sh-body').querySelectorAll('[data-qr]').forEach(b => b.onclick = () => mostrarConvite(b.dataset.qr, b.dataset.l));
+  $('#sh-body').querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
+    if (!confirm(`Remover o orçamento "${b.dataset.l}"? Quem usa perde o acesso, e o arquivo vai para a lixeira do seu Drive.`)) return;
+    try { await scriptCall({ action: 'delbook', book: b.dataset.del }); toast('Orçamento removido.'); openBooks(); }
+    catch (e) { toast(String(e.message || e).slice(0, 120)); }
+  });
+}
+
+/* chegou por um convite: liga o script e pede a senha (ou cria um orçamento novo) */
 function readInvite() {
   const m = location.hash.match(/^#c=([\w-]+)/);
   if (!m) return false;
   history.replaceState(null, '', location.pathname + location.search);
   let inv;
   try { inv = JSON.parse(b64d(m[1])); } catch (e) { inv = null; }
-  if (!inv || !SCRIPT_RE.test(inv.u || '')) { toast('Convite inválido.'); return false; }
-  /* aparelho novo: tira as contas e categorias de exemplo, a casa já tem as suas */
+  const book = inv?.b || '';
+  if (!inv || !SCRIPT_RE.test(inv.u || '') || (book && !BOOK_RE.test(book))) { toast('Convite inválido.'); return false; }
+
   const recs = Object.values(DB.recs);
-  if (recs.length && recs.every(r => String(r.id).startsWith('seed-') && r.updatedAt === 1)) { DB.recs = {}; saveDB(); }
-  if (CFG.scriptUrl !== inv.u) { CFG.scriptUrl = inv.u; CFG.lastSeq = 0; CFG.pushedAt = 0; }
+  const soExemplo = recs.every(r => String(r.id).startsWith('seed-') && r.updatedAt === 1);
+  const outro = CFG.scriptUrl !== inv.u || (CFG.book || '') !== book;
+  if (!outro && CFG.pass) { toast('Este aparelho já está ligado a esse orçamento.'); return false; }
+  if (outro && recs.length && !soExemplo) {
+    if (!confirm('Este aparelho já tem um orçamento. Abrir o convite troca de orçamento e tira os dados daqui deste aparelho (eles continuam guardados no servidor do orçamento atual). Continuar?')) return false;
+    DB.recs = {}; saveDB();
+  } else if (!inv.nb && recs.length && soExemplo) {
+    /* entrar num orçamento que já existe: as contas e categorias vêm de lá */
+    DB.recs = {}; saveDB();
+  }
+  if (inv.nb) seed();   /* orçamento novo começa com contas e categorias de exemplo */
+  if (outro) { CFG.scriptUrl = inv.u; CFG.book = book; CFG.pass = ''; CFG.lastSeq = 0; CFG.pushedAt = 0; }
+
+  if (inv.nb) { saveCfg(); askNewBook(); return true; }
   if (Array.isArray(inv.p) && inv.p.length) CFG.people = inv.p.map(String);
   if (inv.w && CFG.people.includes(inv.w)) { CFG.who = inv.w; CFG.deviceName = 'Celular ' + inv.w; }
   saveCfg();
@@ -1550,6 +1904,29 @@ function askPass(msg) {
     },
     after: () => setTimeout(() => $('#ask').focus(), 120)
   });
+}
+/* convite de orçamento separado: a pessoa escolhe o nome e cria a senha */
+function askNewBook() {
+  openSheet({
+    title: 'Seu orçamento', right: 'Começar', onRight: ok,
+    html: `<p class="note" style="margin:0 2px 12px;font-size:12.5px">Você recebeu um convite para um orçamento só seu na Caderneta.
+        Escolha seu nome e crie uma senha. Para dividir com alguém, mande o mesmo convite e use a mesma senha no outro celular.</p>
+      <div class="field"><label>Seu nome</label><input id="nb-nome" autocomplete="given-name" autocapitalize="words"></div>
+      <div class="field"><label>Senha (mínimo 6 caracteres)</label><input id="nb-p1" type="password" autocomplete="new-password"></div>
+      <div class="field"><label>Repita a senha</label><input id="nb-p2" type="password" autocomplete="new-password"></div>
+      <p class="note">Se este orçamento já tem senha (criada em outro celular), use a mesma. Os dados ficam num arquivo separado,
+        no Google Drive de quem enviou o convite.</p>
+      <button class="btn" id="nb-ok">Começar</button><div style="height:6px"></div>`,
+    after: () => { $('#nb-ok').onclick = ok; setTimeout(() => $('#nb-nome').focus(), 120); }
+  });
+  function ok() {
+    const nome = $('#nb-nome').value.trim(), p1 = $('#nb-p1').value, p2 = $('#nb-p2').value;
+    if (!nome) return toast('Diga seu nome.');
+    if (p1.length < 6) return toast('A senha precisa ter pelo menos 6 caracteres.');
+    if (p1 !== p2) return toast('As senhas não conferem.');
+    CFG.people = [nome]; CFG.who = nome; CFG.deviceName = 'Celular ' + nome; CFG.pass = p1;
+    saveCfg(); closeSheet(); render(); sync({ interactive: true });
+  }
 }
 
 /* ========================= boot ========================= */
