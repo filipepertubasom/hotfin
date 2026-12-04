@@ -82,29 +82,73 @@ function loadLocal() {
   /* v1 -> v2: arquivo novo no servidor, então recomeça a contagem */
   if (CFG.schema !== 2) { CFG.schema = 2; CFG.lastSeq = 0; CFG.pushedAt = 0; }
   saveCfg();
+
+  /* como cada registro está gravado aqui: é a base para saber o que mudou */
+  SHADOW = {};
+  for (const r of Object.values(DB.recs)) SHADOW[r.id] = JSON.stringify(r);
+  const dj = localStorage.getItem(LS_DIRTY);
+  if (dj) { try { DIRTY = JSON.parse(dj) || {}; } catch (e) { DIRTY = {}; } }
+  else {
+    /* vindo da versão que decidia pelo horário: o que passou do último envio entra na fila */
+    DIRTY = {};
+    for (const r of Object.values(DB.recs)) if ((r.updatedAt || 0) > (CFG.pushedAt || 0)) DIRTY[r.id] = { at: r.updatedAt || 0, base: null };
+    saveDirty();
+  }
+  try { CONF = JSON.parse(localStorage.getItem(LS_CONF)) || []; } catch (e) { CONF = []; }
 }
 const saveDB = () => localStorage.setItem(LS_DB, JSON.stringify(DB));
 const saveCfg = () => localStorage.setItem(LS_CFG, JSON.stringify(CFG));
 
+/* ---------- fila de envio ---------- */
+/* Cada alteração feita aqui entra na fila e só sai quando o servidor confirma.
+   A fila guarda também a versão de antes da alteração (base), para juntar por
+   campo com o que outro celular mudou no mesmo registro. */
+const LS_DIRTY = 'caderneta.fila.v1';
+const LS_CONF = 'caderneta.conflitos.v1';
+let DIRTY = {};   /* id -> { at: updatedAt enviado, base: registro antes da 1ª alteração não enviada } */
+let SHADOW = {};  /* id -> JSON do registro como está gravado neste aparelho */
+let CONF = [];    /* alterações daqui que perderam para a de outro celular */
+const saveDirty = () => localStorage.setItem(LS_DIRTY, JSON.stringify(DIRTY));
+const saveConf = () => localStorage.setItem(LS_CONF, JSON.stringify(CONF));
+function marcar(r) {
+  if (!DIRTY[r.id]) { const s = SHADOW[r.id]; DIRTY[r.id] = { at: r.updatedAt, base: s ? JSON.parse(s) : null }; }
+  else DIRTY[r.id].at = r.updatedAt;
+  SHADOW[r.id] = JSON.stringify(r);
+}
+/* o carimbo de uma alteração é sempre maior que o da versão em que ela se baseou,
+   mesmo que o relógio deste celular esteja atrasado em relação ao outro */
+const carimbo = r => Math.max(now(), (r.updatedAt || 0) + 1);
+function gravar(r) {
+  r.updatedAt = carimbo(r); r.by = CFG.who;
+  if (!r.id) r.id = uid();
+  DB.recs[r.id] = r; marcar(r);
+}
 function put(rec) {
-  rec.updatedAt = now();
-  if (!rec.id) rec.id = uid();
-  DB.recs[rec.id] = rec;
-  saveDB(); scheduleSync();
+  gravar(rec);
+  saveDB(); saveDirty(); scheduleSync();
   return rec;
 }
 function putMany(list) {
-  const t = now();
-  list.forEach(r => { r.updatedAt = t; if (!r.id) r.id = uid(); DB.recs[r.id] = r; });
-  saveDB(); scheduleSync();
+  list.forEach(gravar);
+  saveDB(); saveDirty(); scheduleSync();
   return list;
 }
 function softDelete(id) {
   const r = DB.recs[id];
   if (!r) return;
-  r.deleted = true; r.updatedAt = now();
-  saveDB(); scheduleSync();
+  r.deleted = true; gravar(r);
+  saveDB(); saveDirty(); scheduleSync();
 }
+/* reenviar tudo (servidor novo ou "baixar tudo de novo"): a base é o que está aqui */
+function reenviarTudo() {
+  for (const r of Object.values(DB.recs)) if (!DIRTY[r.id]) DIRTY[r.id] = { at: r.updatedAt || 0, base: JSON.parse(SHADOW[r.id] || 'null') };
+  saveDirty();
+}
+function limparLocal() {
+  DB = { recs: {} }; DIRTY = {}; SHADOW = {}; CONF = [];
+  saveDB(); saveDirty(); saveConf();
+}
+const dataHora = ts => new Date(ts).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
 const all = t => Object.values(DB.recs).filter(r => r.t === t && !r.deleted);
 const byId = id => DB.recs[id];
 
@@ -122,60 +166,149 @@ function seed() {
   /* id fixo por nome: cada aparelho novo cria os mesmos registros, e a
      sincronização junta em vez de duplicar contas e categorias padrão */
   const slug = s => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-');
-  const mk = (t, o) => { const r = { id: `seed-${t}-${o.kind}-${slug(o.name)}`, t, updatedAt: 1, deleted: false, ...o }; DB.recs[r.id] = r; return r; };
+  const mk = (t, o) => { const r = { id: `seed-${t}-${o.kind}-${slug(o.name)}`, t, updatedAt: 1, deleted: false, ...o }; DB.recs[r.id] = r; marcar(r); return r; };
   ['Conta corrente', 'Dinheiro'].forEach((n, i) => mk('acct', { name: n, kind: 'conta', ord: i, openCents: 0 }));
   mk('acct', { name: 'Cartão de crédito', kind: 'cartao', ord: 2, closeDay: 28, dueDay: 5, limitCents: 0 });
   ['Moradia', 'Mercado', 'Restaurante', 'Transporte', 'Combustível', 'Contas de casa',
     'Saúde', 'Educação', 'Lazer', 'Assinaturas', 'Vestuário', 'Pets', 'Financiamento',
     'Presentes', 'Outros'].forEach(n => mk('cat', { name: n, kind: 'out', budgetCents: 0 }));
   ['Salário', 'Extra', 'Reembolso', 'Rendimento'].forEach(n => mk('cat', { name: n, kind: 'in' }));
-  saveDB();
+  saveDB(); saveDirty();
 }
 
 /* ========================= merge ========================= */
+/* Chegou do servidor uma versão de um registro que este aparelho ainda não viu:
+   - se aqui não há alteração pendente nele, ela entra;
+   - se há, junta por campo (comparando os dois com a versão de onde partiram):
+     o que só você mudou fica, o que só o outro mudou entra; se os dois mudaram o
+     mesmo campo, vale o mais recente e a outra versão fica em Pendências, para
+     você poder trocar. Exclusão de um lado com alteração do outro também avisa. */
+const META = new Set(['id', 't', 'updatedAt', 'by', '_seq']);
+const mesmo = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+const camposDe = (...os) => [...new Set(os.flatMap(o => Object.keys(o || {})))].filter(k => !META.has(k));
+const copia = o => JSON.parse(JSON.stringify(o));
+function aceitar(r) {
+  DB.recs[r.id] = r; SHADOW[r.id] = JSON.stringify(r); delete DIRTY[r.id];
+}
+function juntar(base, mine, theirs) {
+  const quem = theirs.by || '';
+  const deleNovo = (theirs.updatedAt || 0) > (mine.updatedAt || 0);
+  if (!base) {
+    /* sem a versão de origem (registro criado antes desta versão do app):
+       vale o mais recente; ids fixos (exemplos, projetos migrados, descartes) sem aviso */
+    if (!deleNovo) return { manter: true };
+    if ((mine.updatedAt || 0) <= 1 || mine.t === 'pend' || String(mine.id).startsWith('proj-')) return { rec: theirs };
+    const dif = camposDe(mine, theirs).filter(k => !mesmo(mine[k], theirs[k]));
+    return { rec: theirs, conflito: dif.length ? { tipo: 'campos', campos: dif, quem, venceu: 'outro', perdeu: copia(mine) } : null };
+  }
+  const todos = camposDe(base, mine, theirs);
+  const meus = todos.filter(k => !mesmo(mine[k], base[k]));
+  const deles = todos.filter(k => !mesmo(theirs[k], base[k]));
+  if (!meus.length) return { rec: theirs };
+  /* o outro excluiu e você tinha alterado: fica excluído, sua versão guardada */
+  if (theirs.deleted && !base.deleted && !mine.deleted)
+    return { rec: theirs, conflito: { tipo: 'excluiu', campos: meus, quem, perdeu: copia(mine) } };
+  /* você excluiu e o outro alterou: continua excluído, a versão dele guardada */
+  if (mine.deleted && !base.deleted && !theirs.deleted) {
+    const rec = copia(theirs); rec.deleted = true;
+    return { rec, juntou: true, conflito: deles.length ? { tipo: 'alterou-excluido', campos: deles, quem, perdeu: copia(theirs) } : null };
+  }
+  const rec = copia(theirs), choque = [];
+  for (const k of meus) {
+    if (mesmo(mine[k], theirs[k])) continue;
+    if (deles.includes(k)) { choque.push(k); if (deleNovo) continue; }
+    if (k in mine) rec[k] = mine[k]; else delete rec[k];
+  }
+  const juntou = camposDe(rec, theirs).some(k => !mesmo(rec[k], theirs[k]));
+  const conflito = choque.length
+    ? { tipo: 'campos', campos: choque, quem, venceu: deleNovo ? 'outro' : 'eu', perdeu: copia(deleNovo ? mine : theirs) } : null;
+  return { rec, juntou, conflito };
+}
 function mergeRecs(incoming) {
-  let changed = 0;
+  let n = 0, juntados = 0, conflitos = 0;
   for (const r of incoming) {
     if (!r || !r.id) continue;
-    const cur = DB.recs[r.id];
-    if (!cur || (r.updatedAt || 0) > (cur.updatedAt || 0)) { DB.recs[r.id] = r; changed++; }
+    const cur = DB.recs[r.id], d = DIRTY[r.id];
+    if (!cur) { aceitar(r); n++; continue; }
+    if (!d) { if ((r.updatedAt || 0) > (cur.updatedAt || 0)) { aceitar(r); n++; } continue; }
+    /* há alteração daqui ainda não enviada: só interessa o que é posterior à base */
+    if (d.base && (r.updatedAt || 0) <= (d.base.updatedAt || 0)) continue;
+    const res = juntar(d.base, cur, r);
+    if (res.manter) continue;
+    n++;
+    if (res.conflito) {
+      conflitos++;
+      CONF = CONF.filter(c => c.rid !== r.id);
+      CONF.push({ id: uid(), rid: r.id, at: now(), ...res.conflito });
+      if (CONF.length > 50) CONF = CONF.slice(-50);
+    }
+    if (res.juntou) {
+      /* a versão juntada vira alteração deste aparelho, com a do servidor como base */
+      const rec = res.rec;
+      rec.updatedAt = Math.max(now(), (r.updatedAt || 0) + 1, (cur.updatedAt || 0) + 1); rec.by = CFG.who;
+      DB.recs[r.id] = rec; SHADOW[r.id] = JSON.stringify(rec);
+      DIRTY[r.id] = { at: rec.updatedAt, base: r };
+      juntados++;
+    } else aceitar(res.rec);
   }
-  if (changed) saveDB();
-  return changed;
+  if (n) { saveDB(); saveDirty(); saveConf(); }
+  return { n, juntados, conflitos };
 }
 
 /* ========================= sincronização ========================= */
 let syncing = false, syncTimer = null;
+
+async function chamarScript(recs) {
+  const res = await fetch(CFG.scriptUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({ pass: CFG.pass, since: CFG.lastSeq || 0, recs, ...(CFG.book ? { book: CFG.book } : {}) })
+  });
+  if (!res.ok) throw new Error('o servidor respondeu ' + res.status);
+  const j = await res.json();
+  if (!j.ok) throw new Error({ 'senha invalida': 'Senha de sincronização errada.', 'senha curta': 'A senha precisa ter pelo menos 6 caracteres.',
+    'orcamento nao encontrado': 'Este orçamento não existe mais no servidor.' }[j.error] || j.error || 'erro no servidor');
+  return j;
+}
 
 async function sync({ interactive = false } = {}) {
   if (syncing) return;
   if (!CFG.scriptUrl) { if (interactive) toast('Falta o endereço do script em Ajustes.'); return; }
   syncing = true; paintSyncState();
   try {
-    const pend = Object.values(DB.recs).filter(r => (r.updatedAt || 0) > (CFG.pushedAt || 0));
-    const maxSent = pend.reduce((m, r) => Math.max(m, r.updatedAt || 0), CFG.pushedAt || 0);
-
-    const res = await fetch(CFG.scriptUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ pass: CFG.pass, since: CFG.lastSeq || 0, recs: pend, ...(CFG.book ? { book: CFG.book } : {}) })
-    });
-    if (!res.ok) throw new Error('o servidor respondeu ' + res.status);
-    const j = await res.json();
-    if (!j.ok) throw new Error({ 'senha invalida': 'Senha de sincronização errada.', 'senha curta': 'A senha precisa ter pelo menos 6 caracteres.',
-      'orcamento nao encontrado': 'Este orçamento não existe mais no servidor.' }[j.error] || j.error || 'erro no servidor');
-
-    const recv = Array.isArray(j.recs) ? j.recs : [];
-    const n = mergeRecs(recv);
-    if (n) migrarProjetos();   /* a obra pode ter chegado agora de outro celular */
-    const maxRecv = recv.reduce((m, r) => Math.max(m, r.updatedAt || 0), 0);
-
-    CFG.lastSeq = j.seq || CFG.lastSeq;
-    CFG.pushedAt = Math.max(maxSent, Math.min(maxRecv, now()));
+    /* O servidor guarda só a última versão de cada registro. Por isso o app
+       primeiro busca o que o outro celular mandou e junta com o daqui, e só
+       depois envia a fila; senão a versão daqui apagaria o que o outro mudou
+       em outros campos do mesmo lançamento. Cada registro sai da fila só
+       quando o servidor confirma. */
+    let n = 0, conflitos = 0;
+    for (let volta = 0; volta < 4; volta++) {
+      for (const id of Object.keys(DIRTY)) if (!DB.recs[id]) delete DIRTY[id];
+      const pend = volta === 0 ? [] : Object.keys(DIRTY).map(id => copia(DB.recs[id]));
+      const j = await chamarScript(pend);
+      const recv = Array.isArray(j.recs) ? j.recs : [];
+      const m = mergeRecs(recv);
+      n += m.n; conflitos += m.conflitos;
+      const vieram = new Set(recv.map(r => r.id));
+      for (const r of pend) {
+        const d = DIRTY[r.id];
+        if (!d || vieram.has(r.id)) continue;     /* o servidor tinha outra mais nova: já foi juntada */
+        if (d.at === r.updatedAt) delete DIRTY[r.id];
+        else d.base = r;                          /* alterado de novo durante o envio: segue na fila */
+      }
+      saveDirty();
+      CFG.lastSeq = j.seq || CFG.lastSeq;
+      saveCfg();
+      if (!Object.keys(DIRTY).length) break;
+      if (volta > 0 && !m.juntados) break;        /* o resto foi alterado agora; vai no próximo */
+    }
+    if (n) migrarProjetos();   /* um projeto pode ter chegado agora de outro celular */
     CFG.lastSync = now();
     saveCfg();
 
-    if (n) { render(); toast(`Sincronizado — ${n} atualizaç${n > 1 ? 'ões' : 'ão'} recebida${n > 1 ? 's' : ''}.`); }
+    if (n) render();
+    if (conflitos) toast(`Sincronizado — ${conflitos} alteraç${conflitos > 1 ? 'ões' : 'ão'} ao mesmo tempo. Veja em Pendências.`);
+    else if (n) toast(`Sincronizado — ${n} atualizaç${n > 1 ? 'ões' : 'ão'} recebida${n > 1 ? 's' : ''}.`);
     else if (interactive) toast('Sincronizado. Tudo em dia.');
   } catch (e) {
     console.error(e);
@@ -1185,12 +1318,101 @@ function gruposClassif() {
     .sort((a, b) => (b.sem - a.sem) || b.itens.length - a.itens.length);
 }
 
+/* ---------- alterações ao mesmo tempo (conflitos) ---------- */
+const CAMPO = {
+  cents: 'valor', planCents: 'valor previsto', date: 'data', note: 'observação', cat: 'categoria', acct: 'conta',
+  to: 'conta de destino', status: 'baixa', kind: 'tipo', who: 'quem', parts: 'composição', useParts: 'composição',
+  proj: 'projeto', projItem: 'item do projeto', res: 'reserva', parcN: 'parcela', parcOf: 'nº de parcelas', serie: 'série',
+  faturaYM: 'fatura', name: 'nome', budgetCents: 'limite', byYM: 'orçamento por mês', itens: 'itens', orcCents: 'orçamento',
+  antesCents: 'gasto antes', closeDay: 'dia que vira', dueDay: 'dia do pagamento', openCents: 'saldo inicial',
+  closeOk: 'dias conferidos', deleted: 'exclusão', limitCents: 'limite'
+};
+const nomeCampo = k => CAMPO[k] || k;
+const listaCampos = ks => { const n = [...new Set(ks.map(nomeCampo))]; return n.length > 1 ? n.slice(0, -1).join(', ') + ' e ' + n[n.length - 1] : n[0] || ''; };
+const nomeQuem = q => !q ? 'O outro celular' : q === CFG.who ? 'Você, no outro aparelho,' : q;
+function descReg(r) {
+  if (!r) return 'um registro';
+  if (r.t === 'tx') return `"${r.note || (r.kind === 'pay' ? 'Fatura ' + acctName(r.to) : catName(r.cat))}" de ${fmtD(r.date)} (${money(r.cents)})`;
+  if (r.t === 'acct') return (r.kind === 'cartao' ? 'o cartão ' : 'a conta ') + r.name;
+  if (r.t === 'cat') return 'a categoria ' + r.name;
+  if (r.t === 'proj') return 'o projeto ' + r.name;
+  if (r.t === 'res') return 'a reserva de outras despesas';
+  return 'um registro';
+}
+function fmtCampo(k, v) {
+  if (v === undefined || v === null || v === '') return '—';
+  if (k === 'deleted') return v ? 'excluído' : 'ativo';
+  if (typeof v === 'boolean') return v ? 'sim' : 'não';
+  if (/Cents$/.test(k) || k === 'cents') return money(v);
+  if (k === 'date') return fmtD(v);
+  if (k === 'cat') return catName(v);
+  if (k === 'acct' || k === 'to') return acctName(v);
+  if (k === 'proj') return projName(v) || '—';
+  if (k === 'status') return v === 'plan' ? 'previsto' : 'baixado';
+  if (k === 'faturaYM') return ymShort(v);
+  if (k === 'byYM') return Object.entries(v).filter(([, c]) => c).map(([m, c]) => `${ymShort(m)} ${bare(c)}`).join(' · ') || '—';
+  if (k === 'parts' && Array.isArray(v)) return v.map(p => `${p.name || p.note || 'item'} ${bare(p.cents)}`).join(' · ');
+  if (k === 'itens' && Array.isArray(v)) return v.map(i => i.name).join(', ');
+  if (typeof v === 'object') return JSON.stringify(v).slice(0, 80);
+  return String(v);
+}
+function conflitoItem(c) {
+  const r = DB.recs[c.rid] || c.perdeu, Q = nomeQuem(c.quem), qs = c.quem && c.quem !== CFG.who ? c.quem : 'o outro aparelho';
+  const desc = descReg(r), campos = listaCampos(c.campos.filter(k => k !== 'deleted'));
+  const T = {
+    campos: c.venceu === 'eu'
+      ? [`${Q} também alterou ${desc}`, `Vocês dois mudaram ${campos}. Ficou a sua, que é a mais recente.`]
+      : [`${Q} alterou ${desc} depois de você`, `Vocês dois mudaram ${campos}. Ficou a de ${qs}, que é a mais recente.`],
+    excluiu: [`${Q} excluiu ${desc}`, `Você tinha alterado ${campos || 'esse registro'} antes. Ficou excluído; dá para restaurar com a sua versão.`],
+    'alterou-excluido': [`${Q} alterou ${desc}, que você excluiu`, `Mudou ${campos}. Continua excluído; dá para restaurar com a versão de ${qs}.`]
+  }[c.tipo] || ['Alteração ao mesmo tempo', ''];
+  return { key: 'conf:' + c.id, titulo: T[0], texto: `${T[1]} (${dataHora(c.at)})`, acao: 'Comparar',
+    run: () => openConflito(c), onDescartar: () => tirarConflito(c.id) };
+}
+function tirarConflito(id) { CONF = CONF.filter(c => c.id !== id); saveConf(); }
+function openConflito(c) {
+  const cur = DB.recs[c.rid];
+  if (!cur) { tirarConflito(c.id); toast('Esse registro não existe mais.'); return openPendencias(); }
+  const qs = c.quem && c.quem !== CFG.who ? c.quem : 'outro aparelho';
+  const restaura = c.tipo !== 'campos';
+  const outraNome = c.tipo === 'excluiu' || (c.tipo === 'campos' && c.venceu !== 'eu') ? 'A sua' : `A de ${qs}`;
+  const linhas = c.campos.filter(k => k !== 'deleted').map(k => `<div class="cf-l"><div class="cf-k">${esc(nomeCampo(k))}</div>
+      <div class="cf-v"><span>Ficou</span>${esc(fmtCampo(k, cur[k]))}</div>
+      <div class="cf-v alt"><span>${esc(outraNome)}</span>${esc(fmtCampo(k, c.perdeu[k]))}</div></div>`).join('');
+  const usar = c.tipo === 'excluiu' ? 'Restaurar com a minha versão' : c.tipo === 'alterou-excluido' ? `Restaurar com a versão de ${qs}`
+    : c.venceu === 'eu' ? `Usar a de ${qs}` : 'Usar a minha';
+  const manter = restaura ? 'Deixar excluído' : c.venceu === 'eu' ? 'Manter a minha' : `Manter a de ${qs}`;
+  openSheet({
+    title: 'Alteração ao mesmo tempo', left: 'Voltar', onLeft: openPendencias,
+    html: `<p class="note" style="margin:0 2px 12px;font-size:12px">${esc(conflitoItem(c).titulo)}.${restaura ? ' Hoje está <b>excluído</b>.' : ''}</p>
+      <div class="card" style="padding:4px 14px">${linhas || '<p class="note">Só a exclusão mudou.</p>'}</div>
+      <button class="btn" id="cf-usar" style="width:100%;margin-top:14px">${esc(usar)}</button>
+      <button class="btn ghost" id="cf-manter" style="width:100%;margin-top:8px">${esc(manter)}</button>
+      <div style="height:10px"></div>`,
+    after: () => {
+      $('#cf-usar').onclick = () => {
+        const atual = DB.recs[c.rid];
+        let rec;
+        if (restaura) rec = { ...copia(c.perdeu), deleted: false };
+        else { rec = copia(atual); for (const k of c.campos) { if (k in c.perdeu) rec[k] = copia(c.perdeu[k]); else delete rec[k]; } }
+        rec.updatedAt = atual.updatedAt;   /* para o carimbo novo ficar acima do atual */
+        delete rec._seq;
+        put(rec); tirarConflito(c.id); render(); openPendencias(); toast(restaura ? 'Restaurado.' : 'Pronto.');
+      };
+      $('#cf-manter').onclick = () => { tirarConflito(c.id); render(); openPendencias(); toast('Mantido.'); };
+    }
+  });
+}
+
 function pendencias() {
   const fora = descartadas(), L = [];
   const td = todayISO(), cur = ymOf(td);
   const add = x => { if ((x.keys || [x.key]).some(k => !fora.has(k))) L.push(x); };
   const usadas = new Set();
   for (const t of txs()) { if (t.acct) usadas.add(t.acct); if (t.to) usadas.add(t.to); }
+
+  /* aviso de exclusão some se alguém já restaurou o registro */
+  for (const c of [...CONF].reverse()) if (c.tipo === 'campos' || DB.recs[c.rid]?.deleted) L.push(conflitoItem(c));
 
   if (!CFG.scriptUrl) add({
     key: 'sync', titulo: 'Sincronização desligada', acao: 'Configurar',
@@ -1290,7 +1512,7 @@ function openPendencias() {
     after: () => {
       $('#sh-body').querySelectorAll('[data-pa]').forEach(b => b.onclick = () => L[+b.dataset.pa].run());
       $('#sh-body').querySelectorAll('[data-pd]').forEach(b => b.onclick = () => {
-        const x = L[+b.dataset.pd]; descartar(x.keys || [x.key]); render(); openPendencias(); toast('Descartada.');
+        const x = L[+b.dataset.pd]; if (x.onDescartar) x.onDescartar(); else descartar(x.keys || [x.key]); render(); openPendencias(); toast('Descartada.');
       });
       $('#pend-volta')?.addEventListener('click', () => { all('pend').forEach(r => softDelete(r.id)); render(); openPendencias(); });
     }
@@ -1547,6 +1769,54 @@ function renderContas() {
   $('#add-acct').onclick = () => openAcct(null);
 }
 
+/* ---------- lixeira ---------- */
+/* Excluídos dos últimos 60 dias. Uma série excluída de uma vez aparece como um item só. */
+const LIXO_DIAS = 60;
+function lixeira() {
+  const desde = now() - LIXO_DIAS * 864e5;
+  const L = Object.values(DB.recs)
+    .filter(r => r.deleted && ['tx', 'acct', 'cat', 'proj'].includes(r.t) && (r.updatedAt || 0) >= desde)
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  const G = [];
+  for (const r of L) {
+    const g = G[G.length - 1];
+    if (g && r.t === 'tx' && r.serie && g.serie === r.serie && g.by === (r.by || '') && Math.abs(g.at - r.updatedAt) < 10000) { g.itens.push(r); continue; }
+    G.push({ id: r.id, serie: r.t === 'tx' ? r.serie || null : null, by: r.by || '', at: r.updatedAt || 0, itens: [r] });
+  }
+  return G;
+}
+function lixoTitulo(g) {
+  const r = g.itens[0];
+  if (r.t === 'tx') {
+    const nome = r.note || (r.kind === 'pay' ? 'Fatura ' + acctName(r.to) : r.kind === 'xfer' ? 'Transferência' : catName(r.cat));
+    return g.itens.length > 1 ? `${nome} · ${g.itens.length} lançamentos da série` : `${nome} · ${fmtD(r.date)}`;
+  }
+  return { acct: r.kind === 'cartao' ? 'Cartão ' : 'Conta ', cat: 'Categoria ', proj: 'Projeto ' }[r.t] + r.name;
+}
+function openLixeira() {
+  const G = lixeira().slice(0, 200);
+  openSheet({
+    title: 'Lixeira', left: 'Fechar',
+    html: `<p class="note" style="margin:0 2px 12px;font-size:12px">O que foi excluído nos últimos ${LIXO_DIAS} dias, neste e no outro celular. Restaurar volta para os dois.</p>
+      ${G.length ? `<div class="card" style="padding:2px 14px">${G.map((g, i) => {
+        const r = g.itens[0], tot = g.itens.reduce((s, x) => s + (x.cents || 0), 0);
+        return `<div class="cf-l" style="display:flex;align-items:center;gap:10px">
+          <div style="flex:1;min-width:0"><div class="cf-k" style="margin:0">${esc(lixoTitulo(g))}</div>
+            <div class="lx-q">${r.t === 'tx' ? money(tot) + ' · ' : ''}excluído${g.by ? ' por ' + esc(g.by) : ''} em ${dataHora(g.at)}</div></div>
+          <button class="chip sm" data-lx="${i}">Restaurar</button></div>`;
+      }).join('')}</div>` : '<div class="empty"><div class="e1">Lixeira vazia</div><div class="e2">Nada excluído nos últimos ' + LIXO_DIAS + ' dias.</div></div>'}
+      <div style="height:10px"></div>`,
+    after: () => {
+      $('#sh-body').querySelectorAll('[data-lx]').forEach(b => b.onclick = () => {
+        const g = G[+b.dataset.lx];
+        putMany(g.itens.map(r => { const c = copia(r); c.deleted = false; delete c._seq; return c; }));
+        render(); openLixeira();
+        toast(g.itens.length > 1 ? `${g.itens.length} restaurados.` : 'Restaurado.');
+      });
+    }
+  });
+}
+
 /* ========================= view: ajustes ========================= */
 function renderAjustes() {
   const ok = !!(CFG.scriptUrl && CFG.pass);
@@ -1554,17 +1824,21 @@ function renderAjustes() {
     ? new Date(CFG.lastSync).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
     : 'nunca';
   const TL = { auto: 'automático', light: 'claro', dark: 'escuro' };
+  const nLixo = lixeira().length, nFila = Object.keys(DIRTY).length;
 
   $('#v-ajustes').innerHTML = `
     <div class="sect" style="margin-top:6px">
       <div class="sect-h"><h2>Organização</h2></div>
       <div class="rows">
         <button class="set-row" id="s-pend">
-          <div><div class="k">${PEND ? '<span class="dot err"></span>' : ''}Pendências</div><div class="d">o que falta configurar: dia que vira, parcelas, categorias</div></div>
+          <div><div class="k">${PEND ? '<span class="dot err"></span>' : ''}Pendências</div><div class="d">o que falta configurar e alterações feitas ao mesmo tempo</div></div>
           <span class="v">${PEND || 'nenhuma'}</span></button>
         <button class="set-row" id="s-proj">
           <div><div class="k">Projetos</div><div class="d">obra, viagem, festa: orçamento separado mês a mês</div></div>
           <span class="v">${projAtivos().length || 'criar'}</span></button>
+        <button class="set-row" id="s-lixo">
+          <div><div class="k">Lixeira</div><div class="d">excluídos nos últimos ${LIXO_DIAS} dias e quem excluiu</div></div>
+          <span class="v">${nLixo || 'vazia'}</span></button>
       </div>
     </div>
 
@@ -1580,7 +1854,7 @@ function renderAjustes() {
       <div class="rows">
         <div class="set-row">
           <div><div class="k"><span class="dot ${syncing ? '' : ok ? 'ok' : 'err'}"></span>${syncing ? 'Sincronizando' : ok ? 'Ligado' : 'Não configurado'}</div>
-            <div class="d">Última troca: ${last}</div></div>
+            <div class="d">Última troca: ${last}${nFila ? ` · ${nFila} alteraç${nFila > 1 ? 'ões' : 'ão'} a enviar` : ''}</div></div>
           ${syncing ? '<span class="spin"></span>' : ''}
         </div>
         <button class="set-row" id="s-url">
@@ -1657,6 +1931,7 @@ function renderAjustes() {
 
   $('#s-pend').onclick = openPendencias;
   $('#s-proj').onclick = openProjList;
+  $('#s-lixo').onclick = openLixeira;
   $('#s-theme').onclick = () => {
     CFG.theme = { auto: 'light', light: 'dark', dark: 'auto' }[CFG.theme];
     saveCfg(); applyTheme(); renderAjustes();
@@ -1665,7 +1940,7 @@ function renderAjustes() {
     const u = v.trim();
     if (u && !/^https:\/\/script\.google(usercontent)?\.com\//.test(u))
       return toast('Esse endereço não parece ser do Apps Script.');
-    CFG.scriptUrl = u; CFG.lastSeq = 0; CFG.pushedAt = 0; saveCfg(); renderAjustes();
+    CFG.scriptUrl = u; CFG.lastSeq = 0; reenviarTudo(); saveCfg(); renderAjustes();
   });
   $('#s-pass').onclick = () => askText('Senha de sincronização', CFG.pass,
     'exatamente a mesma do script', v => { CFG.pass = v.trim(); saveCfg(); renderAjustes(); });
@@ -1674,7 +1949,7 @@ function renderAjustes() {
     'ex.: Celular do Filipe', v => { CFG.deviceName = v.trim() || 'Celular'; saveCfg(); renderAjustes(); });
   $('#s-auto').onclick = () => { CFG.autoSync = !CFG.autoSync; saveCfg(); renderAjustes(); };
   $('#s-sync').onclick = () => sync({ interactive: true });
-  $('#s-reset').onclick = () => { CFG.lastSeq = 0; CFG.pushedAt = 0; saveCfg(); sync({ interactive: true }); };
+  $('#s-reset').onclick = () => { CFG.lastSeq = 0; reenviarTudo(); saveCfg(); sync({ interactive: true }); };
   $('#s-people').onclick = () => askText('Pessoas', CFG.people.join(', '), 'separe por vírgula', v => {
     const p = v.split(',').map(s => s.trim()).filter(Boolean);
     if (p.length) { CFG.people = p; if (!p.includes(CFG.who)) CFG.who = p[0]; saveCfg(); renderAjustes(); }
@@ -1707,8 +1982,9 @@ function renderAjustes() {
   $('#s-xlsx').onclick = doExportXlsx;
   $('#s-import').onclick = doImport;
   $('#s-wipe').onclick = () => {
-    if (confirm('Apagar todos os dados deste aparelho?')) {
-      localStorage.removeItem(LS_DB); DB = { recs: {} }; seed(); render(); toast('Dados apagados.');
+    const nf = Object.keys(DIRTY).length;
+    if (confirm('Apagar todos os dados deste aparelho?' + (nf ? ` ${nf} alteraç${nf > 1 ? 'ões' : 'ão'} daqui ainda não ${nf > 1 ? 'foram enviadas e serão perdidas' : 'foi enviada e será perdida'}.` : ''))) {
+      limparLocal(); CFG.lastSeq = 0; saveCfg(); seed(); render(); toast('Dados apagados.');
     }
   };
 }
@@ -1742,7 +2018,7 @@ function askText(title, value, hint, onSave) {
       <p class="note">${esc(hint)}</p></div><div style="height:6px"></div>`,
     /* fecha antes: o onSave pode abrir outra tela, que não deve ser fechada junto */
     onRight: () => { const v = $('#ask').value; closeSheet(); onSave(v); },
-    after: () => setTimeout(() => $('#ask').focus(), 120)
+    after: () => setTimeout(() => $('#ask')?.focus(), 120)
   });
 }
 /* escolha entre opções, usada para séries */
@@ -1950,6 +2226,7 @@ function stepDetails(isEdit) {
           <p class="note">O valor é o de cada ${draft.kind === 'in' ? 'recebimento' : 'parcela'}, e a data é a da parcela atual. As próximas caem uma por mês.</p>` : ''}
       </div>`}
 
+      ${isEdit && byId(draft.id) && (byId(draft.id).updatedAt || 0) > 1 ? `<p class="note" style="text-align:center;margin:4px 0 10px;font-size:11.5px">Última alteração${byId(draft.id).by ? ' por ' + esc(byId(draft.id).by) : ''} em ${dataHora(byId(draft.id).updatedAt)}${DIRTY[draft.id] ? ' · ainda não enviada' : ''}</p>` : ''}
       <button class="btn" id="save">${isEdit ? 'Salvar' : 'Revisar antes de salvar'}</button>
       ${draft.id ? '<button class="btn danger" id="del">Excluir</button>' : ''}
       <div style="height:8px"></div>`,
@@ -2526,7 +2803,6 @@ function restoreRecs(incoming) {
     const k = r.t === 'cat' ? 'cat|' + r.kind + '|' + norm(r.name) : r.t === 'acct' ? 'acct|' + norm(r.name) : null;
     if (k && local[k]) remap[r.id] = local[k];
   }
-  const t = now();
   let n = 0;
   for (const src of incoming) {
     if (!src || !src.id) continue;
@@ -2536,18 +2812,17 @@ function restoreRecs(incoming) {
       const extra = {};
       for (const f of ['openCents', 'closeDay', 'dueDay', 'proj', 'res'])
         if (src[f] !== undefined && JSON.stringify(src[f]) !== JSON.stringify(cur[f])) extra[f] = src[f];
-      if (Object.keys(extra).length) { Object.assign(cur, extra, { updatedAt: t }); n++; }
+      if (Object.keys(extra).length) { Object.assign(cur, extra); gravar(cur); n++; }
       continue;
     }
     const r = { ...src };
     for (const f of ['acct', 'to', 'cat']) if (r[f] && remap[r[f]]) r[f] = remap[r[f]];
     const cur = DB.recs[r.id];
     if (cur && (cur.updatedAt || 0) >= (r.updatedAt || 0)) continue;
-    r.updatedAt = t;
-    DB.recs[r.id] = r;
+    gravar(r);
     n++;
   }
-  if (n) { saveDB(); scheduleSync(); }
+  if (n) { saveDB(); saveDirty(); scheduleSync(); }
   return n;
 }
 
@@ -2690,14 +2965,15 @@ function readInvite() {
   const outro = CFG.scriptUrl !== inv.u || (CFG.book || '') !== book;
   if (!outro && CFG.pass) { toast('Este aparelho já está ligado a esse orçamento.'); return false; }
   if (outro && recs.length && !soExemplo) {
-    if (!confirm('Este aparelho já tem um orçamento. Abrir o convite troca de orçamento e tira os dados daqui deste aparelho (eles continuam guardados no servidor do orçamento atual). Continuar?')) return false;
-    DB.recs = {}; saveDB();
+    const nf = Object.keys(DIRTY).length;
+    if (!confirm('Este aparelho já tem um orçamento. Abrir o convite troca de orçamento e tira os dados daqui deste aparelho (eles continuam guardados no servidor do orçamento atual).' + (nf ? ` Atenção: ${nf} alteraç${nf > 1 ? 'ões' : 'ão'} daqui ainda não ${nf > 1 ? 'foram enviadas e serão perdidas' : 'foi enviada e será perdida'}.` : '') + ' Continuar?')) return false;
+    limparLocal();
   } else if (!inv.nb && recs.length && soExemplo) {
     /* entrar num orçamento que já existe: as contas e categorias vêm de lá */
-    DB.recs = {}; saveDB();
+    limparLocal();
   }
   if (inv.nb) seed();   /* orçamento novo começa com contas e categorias de exemplo */
-  if (outro) { CFG.scriptUrl = inv.u; CFG.book = book; CFG.pass = ''; CFG.lastSeq = 0; CFG.pushedAt = 0; }
+  if (outro) { CFG.scriptUrl = inv.u; CFG.book = book; CFG.pass = ''; CFG.lastSeq = 0; }
 
   if (inv.nb) { saveCfg(); askNewBook(); return true; }
   if (Array.isArray(inv.p) && inv.p.length) CFG.people = inv.p.map(String);
@@ -2715,7 +2991,7 @@ function askPass(msg) {
       const v = $('#ask').value.trim(); if (!v) return;
       CFG.pass = v; saveCfg(); closeSheet(); sync({ interactive: true });
     },
-    after: () => setTimeout(() => $('#ask').focus(), 120)
+    after: () => setTimeout(() => $('#ask')?.focus(), 120)
   });
 }
 /* convite de orçamento separado: a pessoa escolhe o nome e cria a senha */
@@ -2730,7 +3006,7 @@ function askNewBook() {
       <p class="note">Se este orçamento já tem senha (criada em outro celular), use a mesma. Os dados ficam num arquivo separado,
         no Google Drive de quem enviou o convite.</p>
       <button class="btn" id="nb-ok">Começar</button><div style="height:6px"></div>`,
-    after: () => { $('#nb-ok').onclick = ok; setTimeout(() => $('#nb-nome').focus(), 120); }
+    after: () => { $('#nb-ok').onclick = ok; setTimeout(() => $('#nb-nome')?.focus(), 120); }
   });
   function ok() {
     const nome = $('#nb-nome').value.trim(), p1 = $('#nb-p1').value, p2 = $('#nb-p2').value;
