@@ -119,7 +119,10 @@ const isCard = id => byId(id)?.kind === 'cartao';
 
 function seed() {
   if (Object.keys(DB.recs).length) return;
-  const mk = (t, o) => { const r = { id: uid(), t, updatedAt: now(), deleted: false, ...o }; DB.recs[r.id] = r; return r; };
+  /* id fixo por nome: cada aparelho novo cria os mesmos registros, e a
+     sincronização junta em vez de duplicar contas e categorias padrão */
+  const slug = s => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-');
+  const mk = (t, o) => { const r = { id: `seed-${t}-${o.kind}-${slug(o.name)}`, t, updatedAt: 1, deleted: false, ...o }; DB.recs[r.id] = r; return r; };
   ['Conta corrente', 'Dinheiro'].forEach((n, i) => mk('acct', { name: n, kind: 'conta', ord: i, openCents: 0 }));
   mk('acct', { name: 'Cartão de crédito', kind: 'cartao', ord: 2, closeDay: 28, dueDay: 5, limitCents: 0 });
   ['Moradia', 'Mercado', 'Restaurante', 'Transporte', 'Combustível', 'Contas de casa',
@@ -228,6 +231,20 @@ function reservaInfo(ym) {
   return { cents, abatido, usado, gasto, restante: Math.max(0, cents - gasto), estouro: Math.max(0, gasto - cents) };
 }
 const reservaRestante = ym => reservaInfo(ym)?.restante || 0;
+
+/* ---------- fluxo + mensais (igual à linha 52 da planilha) ---------- */
+/* Saldo planejado acumulado: parte de um valor conhecido no fim de um mês e soma,
+   mês a mês, o total orçado (receitas − despesas) menos o que resta da reserva. */
+const PLANO_ID = 'plano-base';
+const plano = () => { const r = byId(PLANO_ID); return r && !r.deleted ? r : null; };
+function fluxoMensais(ym) {
+  const p = plano();
+  if (!p || !p.anchorYM || ym <= p.anchorYM) return null;
+  let s = p.anchorCents || 0;
+  for (let m = shiftYM(p.anchorYM, 1); m <= ym; m = shiftYM(m, 1))
+    s += totals(txOfMonth(m)).netAll - reservaRestante(m);
+  return s;
+}
 /* totais do mês: gasto no cartão conta como despesa do mês (regime de competência
    do seu bolso), mas não mexe em saldo de conta. */
 function totals(list) {
@@ -476,6 +493,7 @@ function renderMes() {
   const orcIn = t.in + t.planIn, orcOut = t.out + t.planOut;
   const restante = res?.restante || 0;
   const sobra = orcIn - orcOut - restante;
+  const fm = fluxoMensais(state.ym);
 
   const pctBar = (v, tot) => tot ? Math.min(100, Math.round(v / tot * 100)) : 0;
   const resHTML = res ? `
@@ -535,6 +553,7 @@ function renderMes() {
         <div><span>Despesas</span><span class="num">${bare(t.out)} <em>de ${bare(orcOut)}</em></span></div>
         ${res ? `<div><span>Reserva outras despesas</span><span class="num">${bare(restante)} <em>restante</em></span></div>` : ''}
         <div class="tot"><span>Sobra para guardar ou investir</span><span class="num ${sobra < 0 ? 'neg' : 'pos'}">${money(sobra)}</span></div>
+        ${fm !== null ? `<div class="tot"><span>Fluxo + mensais (acumulado)</span><span class="num ${fm < 0 ? 'neg' : 'pos'}">${money(fm)}</span></div>` : ''}
       </div>
       <div class="fita-wrap">
         <div class="fita" id="fita">${fita}</div>
@@ -667,6 +686,7 @@ function renderExtrato() {
 /* ========================= view: projeção ========================= */
 function renderProjecao() {
   const p = projetar(HORIZONTE);
+  p.forEach(x => { x.fm = fluxoMensais(x.ym); });
   const menor = p.reduce((m, x) => x.fim < m.fim ? x : m, p[0]);
   const maxAbs = Math.max(1, ...p.map(x => Math.abs(x.fim)));
   const spark = p.map(x => {
@@ -679,6 +699,7 @@ function renderProjecao() {
       <span class="mn">${ymShort(x.ym)}</span>
       <span class="flow">
         <span class="l1">+${bare(x.ent)} · −${bare(x.sai)}${x.fat ? ` · fatura ${bare(x.fat)}` : ''}${x.res ? ` · reserva ${bare(x.res)}` : ''}</span>
+        ${x.fm !== null ? `<span class="l1" style="display:block">fluxo + mensais ${bare(x.fm)}</span>` : ''}
       </span>
       <span class="sal ${x.fim < 0 ? 'neg' : ''}">${bare(x.fim)}</span>
     </button>`).join('');
@@ -697,7 +718,7 @@ function renderProjecao() {
     <div class="sect">
       <div class="sect-h"><h2>Saldo esperado</h2><span class="link">fim de cada mês</span></div>
       <div class="rows proj">${rows}</div>
-      <p class="note">Parte do saldo real de hoje e aplica o que ainda está previsto. Faturas de cartão entram sozinhas no mês em que vencem, e a reserva de outras despesas entra pelo que ainda resta dela.</p>
+      <p class="note">O número à direita parte do saldo real de hoje nas contas e aplica o que ainda está previsto. O "fluxo + mensais" é o da planilha: acumula o total orçado de cada mês menos a reserva que resta, a partir do ponto de partida em Ajustes.</p>
     </div>`;
 
   $('#v-projecao').querySelectorAll('[data-ym]').forEach(b => b.onclick = () => {
@@ -834,6 +855,9 @@ function renderAjustes() {
         <button class="set-row" id="s-res">
           <div><div class="k">Reserva mensal padrão</div><div class="d">${reserva() ? `a partir de ${ymShort(reserva().startYM || ymOf(todayISO()))}; muda um mês só na tela do mês` : 'desligada'}</div></div>
           <span class="v">${reserva() ? bare(reserva().defaultCents || 0) : 'ligar'}</span></button>
+        <button class="set-row" id="s-plano">
+          <div><div class="k">Fluxo + mensais: ponto de partida</div><div class="d">${plano() ? `saldo planejado no fim de ${ymShort(plano().anchorYM)}` : 'defina para ver o acumulado'}</div></div>
+          <span class="v">${plano() ? bare(plano().anchorCents || 0) : 'definir'}</span></button>
       </div>
     </div>
 
@@ -882,6 +906,17 @@ function renderAjustes() {
       r.defaultCents = c; r.deleted = c === 0 && !Object.keys(r.byYM || {}).length;
       put(r); renderAjustes();
     });
+  $('#s-plano').onclick = () => {
+    const p = plano() || { id: PLANO_ID, t: 'plano', anchorYM: shiftYM(ymOf(todayISO()), -1), anchorCents: 0, deleted: false };
+    askText('Ponto de partida', `${p.anchorYM} ${fmtCents(p.anchorCents || 0)}`,
+      'Mês (AAAA-MM) e o "fluxo + mensais" no fim dele, como na planilha. Ex.: 2026-08 -4737,82', v => {
+        const m = String(v).trim().match(/^(\d{4}-\d{2})\s+(-?[\d.,]+)$/);
+        if (!m) return toast('Use o formato 2026-08 -4737,82');
+        p.anchorYM = m[1];
+        p.anchorCents = (m[2].startsWith('-') ? -1 : 1) * toCentsBR(m[2].replace('-', ''));
+        put(p); renderAjustes(); toast('Ponto de partida salvo.');
+      });
+  };
   $('#s-cats-out').onclick = () => openCats('out');
   $('#s-cats-in').onclick = () => openCats('in');
   $('#s-export').onclick = doExport;

@@ -1,5 +1,5 @@
 /* Cache simples: o app abre offline; os dados moram no proprio aparelho. */
-const CACHE = 'caderneta-v3';
+const CACHE = 'caderneta-v4';
 const ASSETS = ['./', './index.html', './app.js', './manifest.webmanifest',
                 './icon-192.png', './icon-512.png'];
 
