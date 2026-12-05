@@ -218,7 +218,8 @@ function telaSenhaOrc() {
   el.querySelector('#tv-volta').onclick = telaEsqueci;
   const ok = () => {
     if (esperaPin()) return tvMsg(msgEspera());
-    if (!CFG.pass || inp.value.trim() !== CFG.pass) { inp.value = ''; return tvMsg(errouPin()); }
+    /* senha de orçamento antigo pode ter espaço nas pontas: compara as duas sem */
+    if (!CFG.pass || inp.value.trim() !== CFG.pass.trim()) { inp.value = ''; return tvMsg(errouPin()); }
     CFG.pinErros = null; saveCfg();
     fluxoPinNovo(camadaTrava(), () => { destrancar(); toast('PIN novo salvo.'); });
   };

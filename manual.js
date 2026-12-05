@@ -128,6 +128,7 @@ const MANUAL = [
   /* ---------------- compartilhar ---------------- */
   { id: 'sync', s: 'Compartilhar e sincronizar', t: 'Como funciona a sincronização', k: 'sincronizar nuvem google drive servidor automático internet fila enviar',
     h: `<p>Os dados ficam no celular e numa cópia no Google Drive de quem configurou a Caderneta. Com <b>Sincronizar sozinho</b> ligado, o app envia as alterações 15 segundos depois de cada mudança, ao abrir e ao voltar para o app.</p>
+      <p>No orçamento separado, essa cópia vai embaralhada com a senha de quem usa: quem configurou a Caderneta guarda o arquivo, mas não lê.</p>
       <p>Sem internet, o que você lança fica numa fila e vai na próxima sincronização. Em Ajustes › Sincronizar você vê quantas alterações faltam enviar.</p>` },
   { id: 'mesmo', s: 'Compartilhar e sincronizar', t: 'Usar com marido ou esposa (mesmo orçamento)', k: 'compartilhar esposa marido casal mesmo orçamento qr code convite senha dividir',
     h: `<ol class="passos"><li>Em Ajustes › <b>Compartilhar</b>, aba <b>Mesmo orçamento</b>, escolha para quem é (ou toque em <b>+ outra pessoa</b>).</li>
@@ -140,14 +141,17 @@ const MANUAL = [
       <li>Envie o link ou mostre o QR code. A pessoa abre, escolhe o nome e <b>cria a senha dela</b>.</li></ol>
       <p>Ela começa com um orçamento vazio, só dela. Ela não vê o seu, e a sua senha não abre o dela.</p>
       <p>Para ela dividir com quem mora junto, ela mesma compartilha pelo app dela, em Ajustes › Compartilhar, e a outra pessoa entra com a mesma senha.</p>
-      <p>Os dados dela saem do celular <b>embaralhados com a senha dela</b>: o arquivo fica no seu Google Drive, mas nem você consegue ler.</p>`,
+      <p>Os dados dela saem do celular <b>embaralhados com a senha dela</b>: o arquivo fica no seu Google Drive, mas nem você consegue ler.
+      Você também não sabe a senha dela e não consegue trocá-la: se ela esquecer, o jeito é um convite novo, com orçamento vazio.</p>`,
     ir: ['Gerar convite', () => (CFG.scriptUrl ? openShare(CFG.book ? 'mesmo' : 'novo') : go('ajustes'))] },
-  { id: 'protegido', s: 'Compartilhar e sincronizar', t: 'Dados embaralhados no orçamento separado', k: 'criptografia embaralhado protegido privacidade ninguém ler drive dono trancado cadeado segurança',
-    h: `<p>No orçamento separado (pai, mãe, amigos), cada lançamento sai do celular embaralhado com a senha do orçamento. O arquivo no Google Drive de quem enviou o convite guarda só números e letras sem sentido: nem o dono do Drive lê valores, nomes ou categorias.</p>
+  { id: 'protegido', s: 'Compartilhar e sincronizar', t: 'Dados embaralhados no orçamento separado', k: 'criptografia embaralhado protegido privacidade ninguém ler drive dono trancado cadeado segurança acesso quem enviou convite vê',
+    h: `<p>No orçamento separado (pai, mãe, amigos), cada lançamento sai do celular embaralhado com a senha do orçamento. O arquivo no Google Drive de quem enviou o convite guarda só números e letras sem sentido.</p>
+      <p><b>Quem enviou o convite não tem acesso aos seus dados.</b> Não lê valores, nomes, categorias nem quem lançou, não sabe a sua senha e não consegue trocá-la nem recuperá-la.
+      Na lista dele aparecem só o nome que ele deu ao convite, quando foi criado e o último acesso. Como o arquivo está no Drive dele, ele pode apagar o orçamento, mas não ler.</p>
       <p>Só abre quem tem a senha. Por isso: <b>guarde a senha</b>. Se ela for esquecida em todos os celulares, não há como recuperar os dados.</p>
       <p>Use uma senha longa, como uma frase de 3 ou 4 palavras: senha curta é mais fácil de descobrir.</p>
       <p>O que já estava lançado não se perde: na primeira sincronização depois da atualização, o app manda tudo de novo, já embaralhado.</p>
-      <p>O orçamento principal (o seu, no seu próprio Drive) continua como sempre.</p>` },
+      <p>O orçamento principal, de quem configurou a Caderneta no próprio Drive, continua como sempre.</p>` },
   { id: 'juntos', s: 'Compartilhar e sincronizar', t: 'Dois celulares editando ao mesmo tempo', k: 'conflito ao mesmo tempo dois celulares simultâneo junta alteração perdida comparar',
     h: `<p>Se vocês dois mexem no mesmo lançamento, o app junta: o que só você mudou fica, e o que só a outra pessoa mudou entra.</p>
       <p>Se os dois mudaram o <b>mesmo campo</b> (o valor, por exemplo), fica a mudança mais recente e a outra aparece em <b>Pendências</b>, com <b>Comparar</b> para escolher qual manter.</p>
@@ -185,10 +189,17 @@ const MANUAL = [
     h: `<p>Ajustes › Aparência › <b>Tema</b>: cada toque alterna entre automático (segue o celular), claro e escuro.</p>` },
 
   /* ---------------- perguntas ---------------- */
-  { id: 'fq-senha', s: 'Perguntas frequentes', t: 'Esqueci a senha', k: 'senha esqueci perdi recuperar',
-    h: `<p>Num celular que já está ligado, abra Ajustes › <b>Senha</b>: ela aparece ali.</p>
-      <p>Num orçamento separado, só quem usa conhece a senha, e é ela que embaralha os dados. Se ninguém lembrar, os dados não têm como ser recuperados: quem enviou o convite pode criar um orçamento novo, vazio.</p>
+  { id: 'fq-senha', s: 'Perguntas frequentes', t: 'Esqueci a senha', k: 'senha esqueci perdi recuperar trocar quem enviou convite',
+    h: `<p>Num celular que já entra, abra Ajustes › <b>Senha</b>: ela aparece ali.</p>
+      <p>No orçamento separado, só quem usa conhece a senha, e é ela que embaralha os dados. Quem enviou o convite não sabe a senha, não vê os dados e não consegue trocar nem recuperar.
+      Se ninguém lembrar, os dados não têm volta: o jeito é começar de novo com um convite novo, vazio.</p>
+      <p>A senha não entra? Veja <b>Diz que a senha está errada</b>.</p>
       <p>Esqueceu o PIN de 4 números? Veja <b>Esqueci o PIN</b>.</p>` },
+  { id: 'fq-senha-errada', s: 'Perguntas frequentes', t: 'Diz que a senha está errada', k: 'senha errada incorreta inválida não entra não aceita sincronização erro maiúscula acento script',
+    h: `<p>No orçamento separado, a senha é a que foi criada no primeiro acesso a ele, e é a mesma em todos os celulares desse orçamento. A senha do orçamento principal (a do script de quem configurou a Caderneta) não abre.</p>
+      <p>Num celular que já entra, Ajustes › <b>Senha</b> mostra a senha certa. Confira letras maiúsculas e minúsculas, acentos e se o corretor do teclado trocou alguma palavra. Espaço sobrando no começo ou no fim não atrapalha.</p>
+      <p>Para corrigir: Ajustes › <b>Senha</b>, digite de novo e toque em <b>Sincronizar agora</b>.</p>`,
+    ir: ['Abrir Ajustes', () => go('ajustes')] },
   { id: 'fq-pin', s: 'Perguntas frequentes', t: 'Esqueci o PIN', k: 'pin esqueci perdi recuperar código email bloqueado',
     h: `<p>Na tela do PIN, toque em <b>Esqueci o PIN</b> › <b>Enviar código</b>. Chega no seu e-mail um código de 6 números (olhe também no spam). Digite no app e crie um PIN novo.</p>
       <p>Sem acesso ao e-mail? Na mesma tela, use a <b>senha do orçamento</b> (a da sincronização).</p>` },
@@ -199,7 +210,7 @@ const MANUAL = [
     h: `<p>Sim. Depois de aberto uma vez (ou instalado), o app funciona sem internet. O que você lançar fica na fila e sobe quando a internet voltar.</p>` },
   { id: 'fq-dados', s: 'Perguntas frequentes', t: 'Onde ficam meus dados? Quem mais vê?', k: 'privacidade segurança dados quem vê google drive',
     h: `<p>No seu celular e num arquivo no Google Drive de quem configurou a Caderneta. No app, só entra quem tem o convite e a senha do orçamento.</p>
-      <p>No orçamento separado, o arquivo guarda os dados embaralhados com a senha: nem o dono do Drive lê. Veja <b>Dados embaralhados no orçamento separado</b>.</p>
+      <p>No orçamento separado, o arquivo guarda os dados embaralhados com a senha: quem configurou a Caderneta guarda o arquivo, mas não lê nem sabe a senha. Veja <b>Dados embaralhados no orçamento separado</b>.</p>
       <p>A senha nunca vai em link ou QR code. Para ninguém abrir o app no seu celular, ligue o <b>PIN ao abrir</b>.</p>` },
   { id: 'fq-negativa', s: 'Perguntas frequentes', t: 'A sobra do mês ficou negativa', k: 'negativo vermelho estourou faltando dinheiro',
     h: `<p>O mês está planejado para gastar mais do que entra. Veja em <b>Para onde foi</b> o que pesa mais, reduza limites ou a reserva do mês, ou adie despesas previstas.</p>
@@ -282,7 +293,7 @@ function abrirTopico(id) {
 }
 function ajTopico(m, i, aberto, comSecao) {
   return `<details class="aj" id="aj-${m.id}"${aberto ? ' open' : ''}>
-    <summary>${comSecao ? `<span class="aj-s">${esc(m.s)}</span>` : ''}${esc(m.t)}</summary>
+    <summary>${comSecao ? `<span class="aj-s">${esc(m.s)}</span>` : ''}<span>${esc(m.t)}</span></summary>
     <div class="aj-b">${m.h}${m.ir ? `<button class="chip sm aj-ir" data-ir="${i}">${esc(m.ir[0])} ›</button>` : ''}</div>
   </details>`;
 }

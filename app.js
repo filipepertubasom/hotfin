@@ -342,7 +342,7 @@ async function chamarScript(recs) {
   });
   if (!res.ok) throw new Error('o servidor respondeu ' + res.status);
   const j = await res.json();
-  if (!j.ok) throw new Error({ 'senha invalida': 'Senha de sincronização errada.', 'senha curta': 'A senha precisa ter pelo menos 6 caracteres.',
+  if (!j.ok) throw new Error({ 'senha invalida': CFG.book ? 'Senha errada para este orçamento. Confira maiúsculas, acentos e o corretor do teclado.' : 'Senha de sincronização errada.', 'senha curta': 'A senha precisa ter pelo menos 6 caracteres.',
     'orcamento nao encontrado': 'Este orçamento não existe mais no servidor.' }[j.error] || j.error || 'erro no servidor');
   j.recs = Array.isArray(j.recs) ? j.recs : [];
   j.falhas = 0; j.claros = [];
@@ -2061,8 +2061,10 @@ function renderAjustes() {
       return toast('Esse endereço não parece ser do Apps Script.');
     CFG.scriptUrl = u; CFG.lastSeq = 0; reenviarTudo(); saveCfg(); renderAjustes();
   });
-  $('#s-pass').onclick = () => askText('Senha de sincronização', CFG.pass,
-    'exatamente a mesma do script', v => { CFG.pass = v.trim(); saveCfg(); renderAjustes(); });
+  /* orçamento separado: a senha é a criada no primeiro acesso a ele, nunca a do script */
+  $('#s-pass').onclick = () => askText(CFG.book ? 'Senha deste orçamento' : 'Senha de sincronização', CFG.pass,
+    CFG.book ? 'a criada no primeiro acesso a este orçamento, a mesma em todos os celulares dele (não é a senha do script)'
+      : 'exatamente a mesma do script', async v => { await acertarSenha(v); renderAjustes(); });
   $('#s-share').onclick = () => openShare();
   $('#s-device').onclick = () => askText('Nome deste aparelho', CFG.deviceName,
     'ex.: Celular do Filipe', v => { CFG.deviceName = v.trim() || 'Celular'; saveCfg(); renderAjustes(); });
@@ -2998,7 +3000,7 @@ function openShare(modo = 'mesmo', para = null) {
 
   /* quem divide ESTE orçamento: entra com a mesma senha e vê tudo */
   const intro = `<div class="share-box"><b>Para quem divide as contas com você</b>, como marido ou esposa.
-      A pessoa vê e altera todos os lançamentos deste orçamento e entra com ${dono ? 'a sua senha da Caderneta' : 'a mesma senha que você criou'}.</div>
+      A pessoa vê e altera todos os lançamentos deste orçamento e entra com ${dono ? 'a sua senha da Caderneta' : 'a senha deste orçamento, a mesma deste celular'}.</div>
     ${dono ? `<div class="share-box warn">Pai, mãe ou amigos que querem controlar o próprio dinheiro não entram aqui: use
       <button class="link" id="sh-ir-novo">Orçamento separado</button>. Assim eles não veem o seu orçamento.</div>` : ''}`;
   const pedirNome = `${intro}
@@ -3150,7 +3152,10 @@ function readInvite() {
   if (Array.isArray(inv.p) && inv.p.length) CFG.people = inv.p.map(String);
   if (inv.w && CFG.people.includes(inv.w)) { CFG.who = inv.w; CFG.deviceName = 'Celular ' + inv.w; }
   saveCfg();
-  askPass(`Olá${inv.w ? ', ' + inv.w : ''}! Digite a senha da Caderneta para trazer os dados.`);
+  const ola = `Olá${inv.w ? ', ' + inv.w : ''}!`;
+  askPass(book
+    ? `${ola} Digite a senha deste orçamento: a mesma usada nos outros celulares dele (num celular que já entra, ela aparece em Ajustes › Senha).`
+    : `${ola} Digite a senha da Caderneta para trazer os dados.`);
   return true;
 }
 function askPass(msg) {
@@ -3158,12 +3163,37 @@ function askPass(msg) {
     title: 'Senha', right: 'Entrar',
     html: `<p class="note" style="margin:0 2px 10px;font-size:12.5px">${esc(msg)}</p>
       <div class="field"><input id="ask" type="password" autocomplete="current-password"></div><div style="height:6px"></div>`,
-    onRight: () => {
-      const v = $('#ask').value.trim(); if (!v) return;
-      CFG.pass = v; saveCfg(); closeSheet(); sync({ interactive: true });
+    onRight: async () => {
+      const v = $('#ask').value; if (!v.trim()) return;
+      closeSheet(); await acertarSenha(v); sync({ interactive: true });
     },
     after: () => setTimeout(() => $('#ask')?.focus(), 120)
   });
+}
+/* O servidor confere a senha exatamente como chega. Orçamentos criados antes da
+   v12 guardaram a senha sem tirar os espaços das pontas; então, ao digitar a
+   senha, o app tenta sem espaços, como foi digitada e com um espaço no fim
+   (o que o teclado ou o copiar e colar costumam deixar) e fica com a que entra.
+   Só quando a pessoa digita a senha; a sincronização normal não muda. */
+async function senhaConfere(p) {
+  const res = await fetch(CFG.scriptUrl, {
+    method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({ pass: p, since: 9e15, recs: [], ...(CFG.book ? { book: CFG.book } : {}) })
+  });
+  const j = await res.json();
+  if (j.ok) return true;
+  if (j.error === 'senha invalida') return false;
+  throw new Error(j.error || 'erro no servidor');
+}
+async function acertarSenha(digitada) {
+  const limpa = String(digitada || '').trim();
+  CFG.pass = limpa; saveCfg();
+  if (!limpa || !CFG.scriptUrl) return;
+  try {
+    for (const p of [...new Set([limpa, digitada, limpa + ' '])]) {
+      if (await senhaConfere(p)) { CFG.pass = p; saveCfg(); return; }
+    }
+  } catch (e) { }   /* sem internet ou servidor fora: fica a sem espaços, e a sincronização avisa */
 }
 /* convite de orçamento separado: a pessoa escolhe o nome e cria a senha */
 function askNewBook() {
@@ -3181,14 +3211,16 @@ function askNewBook() {
       <button class="btn" id="nb-ok">Começar</button><div style="height:6px"></div>`,
     after: () => { $('#nb-ok').onclick = ok; setTimeout(() => $('#nb-nome')?.focus(), 120); }
   });
-  function ok() {
-    const nome = $('#nb-nome').value.trim(), p1 = $('#nb-p1').value, p2 = $('#nb-p2').value;
+  async function ok() {
+    /* a senha nova vale sem os espaços das pontas (acertarSenha cuida de orçamento já criado com espaço) */
+    const nome = $('#nb-nome').value.trim(), digitada = $('#nb-p1').value, p1 = digitada.trim(), p2 = $('#nb-p2').value.trim();
     if (!nome) return toast('Diga seu nome.');
     if (p1.length < 6) return toast('A senha precisa ter pelo menos 6 caracteres.');
     if (p1 !== p2) return toast('As senhas não conferem.');
     if (p1.length < 10 && !confirm('Senha curta é mais fácil de descobrir, e é ela que tranca seus dados. Se este orçamento já usa essa senha, tudo bem. Usar mesmo assim?')) return;
-    CFG.people = [nome]; CFG.who = nome; CFG.deviceName = 'Celular ' + nome; CFG.pass = p1;
-    saveCfg(); closeSheet(); render(); sync({ interactive: true });
+    CFG.people = [nome]; CFG.who = nome; CFG.deviceName = 'Celular ' + nome;
+    const senha = acertarSenha(digitada);   /* já grava a senha; a conferência no servidor vem depois */
+    closeSheet(); render(); await senha; sync({ interactive: true });
   }
 }
 
