@@ -399,7 +399,7 @@ async function sync({ interactive = false } = {}) {
       if (!Object.keys(DIRTY).length) break;
       if (volta > 0 && !m.juntados && !protegidos) break;   /* o resto foi alterado agora; vai no próximo */
     }
-    if (n) migrarProjetos();   /* um projeto pode ter chegado agora de outro celular */
+    if (n) { migrarFaturas(); migrarProjetos(); }   /* pode ter chegado agora de outro celular */
     CFG.lastSync = now();
     saveCfg();
 
@@ -538,6 +538,41 @@ function migrarProjetos() {
   return novos.length;
 }
 
+/* A planilha fixou cada compra e cada pagamento importados na fatura do mês em que
+   vencem (na importação todo cartão pagava depois de virar, então fatYM e faturaYM
+   eram o próprio mês do vencimento). Mudar depois o dia que vira para depois do dia
+   do pagamento empurrava essas faturas um mês. Aqui elas passam a guardar o mês do
+   vencimento (venceFix), que não depende dos dias; fatYM e faturaYM são refeitos com
+   os dias de hoje, para quem ainda está na versão anterior do app ver o mesmo.
+   Pagamento lançado no app guarda o vencimento pelos dias de agora. */
+function migrarFaturas() {
+  const mudou = [];
+  for (const t of txs()) {
+    if (t.venceFix) continue;
+    if ((t.kind === 'out' || t.kind === 'in') && t.fatYM && isCard(t.acct) && String(t.id).startsWith('imp-')) {
+      t.venceFix = t.fatYM; t.fatYM = compFor(byId(t.acct), t.venceFix); mudou.push(t);
+    } else if (t.kind === 'pay' && t.faturaYM && isCard(t.to)) {
+      const a = byId(t.to);
+      t.venceFix = String(t.id).startsWith('imp-') ? t.faturaYM : venceYM(a, t.faturaYM);
+      t.faturaYM = compFor(a, t.venceFix); mudou.push(t);
+    }
+  }
+  if (mudou.length) putMany(mudou);
+  return mudou.length;
+}
+/* dias do cartão mudaram: o que tem vencimento fixo fica no mesmo vencimento */
+function realinharFaturas(a) {
+  const mudou = [];
+  for (const t of txs()) {
+    if (!t.venceFix) continue;
+    const f = compFor(a, t.venceFix);
+    if (t.acct === a.id && t.fatYM && (t.kind === 'out' || t.kind === 'in')) { if (t.fatYM !== f) { t.fatYM = f; mudou.push(t); } }
+    else if (t.kind === 'pay' && t.to === a.id && t.faturaYM !== f) { t.faturaYM = f; mudou.push(t); }
+  }
+  if (mudou.length) putMany(mudou);
+  return mudou.length;
+}
+
 /* ---------- fluxo + mensais (igual à linha 52 da planilha) ---------- */
 /* Saldo planejado acumulado: parte de um valor conhecido no fim de um mês e soma,
    mês a mês, o total orçado (receitas − despesas) menos o que resta da reserva. */
@@ -582,8 +617,13 @@ const saldoContas = () => banks().reduce((s, a) => s + acctBalance(a.id), 0);
 function faturaYM(a, iso) {
   return dayOf(iso) <= (a.closeDay || 28) ? ymOf(iso) : shiftYM(ymOf(iso), 1);
 }
-/* competência de um lançamento no cartão; a importação da planilha fixa a fatura */
-const txFat = (a, t) => t.fatYM || faturaYM(a, t.date);
+/* competência de um lançamento no cartão. A importação da planilha fixa a fatura pelo
+   mês em que ela vence (venceFix): mudar os dias do cartão não tira a compra do lugar.
+   Sem fatYM ao lado, venceFix não vale: uma versão anterior do app mudou a data e
+   apagou só o fatYM, então a compra volta a seguir a data. */
+const txFat = (a, t) => t.venceFix && t.fatYM ? compFor(a, t.venceFix) : t.fatYM || faturaYM(a, t.date);
+/* competência que um pagamento de fatura quita */
+const payFat = (a, t) => t.venceFix && a ? compFor(a, t.venceFix) : t.faturaYM;
 /* em que mês a fatura de competência C é paga */
 function venceYM(a, ym) {
   return (a.dueDay || 5) > (a.closeDay || 28) ? ym : shiftYM(ym, 1);
@@ -610,7 +650,7 @@ function faturaTotal(a, ym, onlyDone) {
 }
 function faturaPaga(a, ym) {
   let s = 0;
-  for (const t of txs()) if (t.kind === 'pay' && t.to === a.id && t.faturaYM === ym && isDone(t)) s += t.cents;
+  for (const t of txs()) if (t.kind === 'pay' && t.to === a.id && payFat(a, t) === ym && isDone(t)) s += t.cents;
   return s;
 }
 const faturaAberta = (a, ym) => faturaTotal(a, ym, false) - faturaPaga(a, ym);
@@ -702,7 +742,7 @@ function rowTx(x, comData) {
   const done = isDone(x);
   const sign = x.kind === 'in' ? 'i' : x.kind === 'out' ? 'o' : 'x';
   const label = x.kind === 'pay'
-    ? `Fatura ${acctName(x.to)} · ${ymShort(x.faturaYM || ymOf(x.date))}`
+    ? `Fatura ${acctName(x.to)} · ${ymShort(payFat(byId(x.to), x) || ymOf(x.date))}`
     : x.kind === 'xfer' ? `${acctName(x.acct)} → ${acctName(x.to)}` : catName(x.cat);
   const ajust = x.pagoCartao ? `pago no cartão · previsto ${bare(x.pagoCartao.previsto)}${x.pagoCartao.taxaCents ? ` + taxa ${bare(x.pagoCartao.taxaCents)}` : ''}`
     : x.planCents && x.planCents !== x.cents ? `previsto ${bare(x.planCents)}` : '';
@@ -823,7 +863,7 @@ function openBaixa(t) {
     const date = $('#b-date').value || t.date;
     if (modo === 'cartao') {
       if (!cartao) return toast('Escolha o cartão.');
-      const novo = { ...t, acct: cartao, cents: c, date }; delete novo.fatYM;
+      const novo = { ...t, acct: cartao, cents: c, date }; delete novo.fatYM; delete novo.venceFix;
       if (t.proj) {
         const falta = projFalta([novo], [t.id]);
         if (falta.length) return bloqueioProj(falta, () => noCartao(c, date), () => openBaixa(t));
@@ -846,7 +886,7 @@ function openBaixa(t) {
     if (!t.planCents) t.planCents = prev;
     t.acct = cartao; t.cents = c; t.mainCents = c; t.date = date; t.status = 'done';
     if (t.useParts) t.useParts = false;
-    delete t.fatYM;   /* a fatura sai do dia que vira do cartão */
+    delete t.fatYM; delete t.venceFix;   /* a fatura sai do dia que vira do cartão */
     CFG.taxaCartao = { ...(CFG.taxaCartao || {}), [cartao]: pct }; CFG.ultCartaoPag = cartao; saveCfg();
     put(t); closeSheet(); render();
     toast(`Lançado no ${a.name}: fatura que vence em ${fmtD(venceISO(a, faturaYM(a, date)))}.`);
@@ -874,7 +914,7 @@ function desfazerCartao(t) {
   if (p.planAntes == null) delete t.planCents; else t.planCents = p.planAntes;
   if (p.mainAntes == null) delete t.mainCents; else t.mainCents = p.mainAntes;
   t.useParts = p.partsAntes;
-  delete t.pagoCartao; delete t.fatYM;
+  delete t.pagoCartao; delete t.fatYM; delete t.venceFix;
   put(t); render();
   toast(`Voltou para previsto em ${acctName(p.conta)}.`);
 }
@@ -1522,7 +1562,7 @@ const CAMPO = {
   cents: 'valor', planCents: 'valor previsto', date: 'data', note: 'observação', cat: 'categoria', acct: 'conta',
   to: 'conta de destino', status: 'baixa', kind: 'tipo', who: 'quem', parts: 'composição', useParts: 'composição',
   proj: 'projeto', projItem: 'item do projeto', res: 'reserva', parcN: 'parcela', parcOf: 'nº de parcelas', serie: 'série',
-  faturaYM: 'fatura', name: 'nome', budgetCents: 'limite', byYM: 'orçamento por mês', itens: 'itens', orcCents: 'orçamento',
+  faturaYM: 'fatura', fatYM: 'fatura', venceFix: 'vencimento da fatura', name: 'nome', budgetCents: 'limite', byYM: 'orçamento por mês', itens: 'itens', orcCents: 'orçamento',
   antesCents: 'gasto antes', closeDay: 'dia que vira', dueDay: 'dia do pagamento', openCents: 'saldo inicial',
   closeOk: 'dias conferidos', deleted: 'exclusão', limitCents: 'limite'
 };
@@ -1548,7 +1588,7 @@ function fmtCampo(k, v) {
   if (k === 'acct' || k === 'to') return acctName(v);
   if (k === 'proj') return projName(v) || '—';
   if (k === 'status') return v === 'plan' ? 'previsto' : 'baixado';
-  if (k === 'faturaYM') return ymShort(v);
+  if (k === 'faturaYM' || k === 'fatYM' || k === 'venceFix') return ymShort(v);
   if (k === 'byYM') return Object.entries(v).filter(([, c]) => c).map(([m, c]) => `${ymShort(m)} ${bare(c)}`).join(' · ') || '—';
   if (k === 'parts' && Array.isArray(v)) return v.map(p => `${p.name || p.note || 'item'} ${bare(p.cents)}`).join(' · ');
   if (k === 'itens' && Array.isArray(v)) return v.map(i => i.name).join(', ');
@@ -2378,7 +2418,7 @@ function stepDetails(isEdit) {
         <div class="datebar"><input type="date" id="f-date" value="${draft.date}">
           <button class="chip sm" data-dq="0" aria-pressed="${draft.date === todayISO()}">Hoje</button>
           <button class="chip sm" data-dq="-1" aria-pressed="${draft.date === isoAdd(todayISO(), -1)}">Ontem</button></div>
-        ${!isX && isCard(draft.acct) ? `<p class="hint">${draft.fatYM && isEdit ? 'Fatura fixada na importação: ' + faturaTexto(byId(draft.acct), draft.date, draft.fatYM) : 'Esta compra ' + faturaTexto(byId(draft.acct), draft.date)} · orçamento de ${ymShort(bm(draft))}.</p>` : ''}
+        ${!isX && isCard(draft.acct) ? `<p class="hint">${draft.fatYM && isEdit ? 'Fatura fixada na importação: ' + faturaTexto(byId(draft.acct), draft.date, txFat(byId(draft.acct), draft)) : 'Esta compra ' + faturaTexto(byId(draft.acct), draft.date)} · orçamento de ${ymShort(bm(draft))}.</p>` : ''}
         ${draft.parcOf ? `<p class="hint">Parcela ${draft.parcN} de ${draft.parcOf}.</p>` : ''}
       </div>
 
@@ -2566,7 +2606,7 @@ function stepDetails(isEdit) {
     /* compra no cartão: mudou a data ou o cartão, a fatura volta a ser calculada pelo dia que vira */
     if (draft.id && draft.fatYM) {
       const old = byId(draft.id);
-      if (old && (old.date !== draft.date || old.acct !== draft.acct)) delete draft.fatYM;
+      if (old && (old.date !== draft.date || old.acct !== draft.acct)) { delete draft.fatYM; delete draft.venceFix; }
     }
     /* pago no cartão e depois trocado para uma conta na edição: deixa de ser pagamento no cartão */
     if (draft.pagoCartao && !isCard(draft.acct)) delete draft.pagoCartao;
@@ -2738,7 +2778,7 @@ function openPay(card, ym) {
     if (!sel) return toast('Escolha a conta de origem.');
     put({
       t: 'tx', kind: 'pay', cents: c, date: $('#p-date').value || dv, status: 'done',
-      acct: sel, to: card.id, faturaYM: ym, cat: '', who: CFG.who,
+      acct: sel, to: card.id, faturaYM: ym, venceFix: venceYM(card, ym), cat: '', who: CFG.who,
       note: `Fatura ${card.name} ${ymShort(ym)}`, deleted: false
     });
     closeSheet(); render(); toast('Fatura paga.');
@@ -2807,13 +2847,19 @@ function openAcct(a, voltar) {
   function save() {
     d.name = $('#a-name').value.trim();
     if (!d.name) return toast('Dê um nome para a conta.');
+    let fixas = 0;
     if (d.kind === 'cartao') {
       d.closeDay = clamp(+$('#a-close').value || 28, 1, 31);
       d.dueDay = clamp(+$('#a-due').value || 5, 1, 31);
       d.limitCents = toCents($('#a-limit').value);
       d.closeOk = true;   /* conferido por quem usa o cartão: sai das pendências */
     } else d.openCents = toCents($('#a-open').value);
-    put(d); render(); toast(d.kind === 'cartao' ? 'Cartão salvo. Os dias valem para todas as compras sem fatura fixada.' : 'Conta salva.');
+    put(d);
+    if (d.kind === 'cartao' && d.id) fixas = realinharFaturas(d);
+    render();
+    toast(d.kind !== 'cartao' ? 'Conta salva.' : fixas
+      ? `Cartão salvo. ${fixas} lançamento${fixas > 1 ? 's' : ''} da planilha e fatura${fixas > 1 ? 's' : ''} paga${fixas > 1 ? 's' : ''} continua${fixas > 1 ? 'm' : ''} no mesmo vencimento.`
+      : 'Cartão salvo. Os dias valem para as compras pela data; as importadas continuam no mesmo vencimento.');
     voltar ? voltar() : closeSheet();
   }
 }
@@ -2902,7 +2948,7 @@ function planilhaExcel() {
       t.kind === 'pay' || t.kind === 'xfer' ? '' : catName(t.cat), acctName(t.acct), t.to ? acctName(t.to) : '',
       R(t.cents), R(efeito), t.planCents ? R(t.planCents) : '', t.who || '', t.note || '',
       t.parcOf ? `${t.parcN}/${t.parcOf}` : '', t.kind === 'out' ? (t.res ? 'Sim' : 'Não') : '',
-      card ? venceISO(a, txFat(a, t)) : t.kind === 'pay' ? venceISO(byId(t.to) || {}, t.faturaYM || ymOf(t.date)) : '',
+      card ? venceISO(a, txFat(a, t)) : t.kind === 'pay' ? venceISO(byId(t.to) || {}, payFat(byId(t.to), t) || ymOf(t.date)) : '',
       (t.parts || []).filter(p => p.cents).map(p => `${p.note || 'item'} ${fmtCents(p.cents)}`).join('; '),
       t.proj ? projName(t.proj) : '',
       t.proj && t.projItem ? ((byId(t.proj)?.itens || []).find(i => i.id === t.projItem)?.name || '') : ''];
@@ -2941,7 +2987,7 @@ function planilhaExcel() {
     const comps = new Set();
     for (const t of txs()) {
       if (t.acct === a.id && (t.kind === 'out' || t.kind === 'in')) comps.add(txFat(a, t));
-      if (t.kind === 'pay' && t.to === a.id && t.faturaYM) comps.add(t.faturaYM);
+      if (t.kind === 'pay' && t.to === a.id && payFat(a, t)) comps.add(payFat(a, t));
     }
     [...comps].sort().forEach(c => {
       const orc = faturaTotal(a, c, false), pago = faturaPaga(a, c);
@@ -3330,6 +3376,7 @@ function askNewBook() {
 loadLocal();
 applyTheme();
 seed();
+migrarFaturas();    /* antes dos projetos: o orçamento do projeto usa o mês de cada fatura */
 migrarProjetos();
 
 document.querySelectorAll('nav.tabs button[data-tab]').forEach(b => b.onclick = () => go(b.dataset.tab));

@@ -119,7 +119,8 @@ const MANUAL = [
     ir: ['Abrir Contas', () => go('contas')] },
   { id: 'vira', s: 'Contas e cartões', t: 'Dia que vira e dia do pagamento', k: 'fechamento vencimento fatura vira melhor dia de compra',
     h: `<p><b>Dia que vira</b> é o fechamento da fatura: compras até esse dia entram na fatura atual; depois dele, na próxima. <b>Dia do pagamento</b> é o vencimento.</p>
-      <p>Esses dois dias decidem em que mês do orçamento cada compra conta. Confira no app do banco e acerte em Contas, tocando no cartão.</p>` },
+      <p>Esses dois dias decidem em que mês do orçamento cada compra conta. Confira no app do banco e acerte em Contas, tocando no cartão.</p>
+      <p>Mudar os dias vale para as compras lançadas pela data. As compras que vieram da planilha e as faturas já pagas continuam na fatura com o mesmo vencimento, sem pular de mês.</p>` },
   { id: 'pagar', s: 'Contas e cartões', t: 'Pagar a fatura', k: 'pagar fatura cartão boleto pagamento',
     h: `<ol class="passos"><li>Na guia <b>Contas</b>, toque em <b>Pagar</b> ao lado do cartão.</li>
       <li>Confira o valor pago, a conta de onde sai e a data.</li></ol>
