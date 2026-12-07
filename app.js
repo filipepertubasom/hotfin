@@ -704,7 +704,8 @@ function rowTx(x, comData) {
   const label = x.kind === 'pay'
     ? `Fatura ${acctName(x.to)} · ${ymShort(x.faturaYM || ymOf(x.date))}`
     : x.kind === 'xfer' ? `${acctName(x.acct)} → ${acctName(x.to)}` : catName(x.cat);
-  const ajust = x.planCents && x.planCents !== x.cents ? `previsto ${bare(x.planCents)}` : '';
+  const ajust = x.pagoCartao ? `pago no cartão · previsto ${bare(x.pagoCartao.previsto)}${x.pagoCartao.taxaCents ? ` + taxa ${bare(x.pagoCartao.taxaCents)}` : ''}`
+    : x.planCents && x.planCents !== x.cents ? `previsto ${bare(x.planCents)}` : '';
   const sub = [x.note, (x.kind === 'xfer' || x.kind === 'pay') ? '' : acctName(x.acct), x.who, ajust]
     .filter(Boolean).join(' · ');
   const pills = (x.parcOf ? `<span class="pill">${x.parcN}/${x.parcOf}</span>` : x.serie ? '<span class="pill">série</span>' : '')
@@ -727,6 +728,8 @@ function wireRows(root) {
     e.stopPropagation();
     const t = byId(b.dataset.toggle); if (!t) return;
     if (!isDone(t) && t.kind !== 'pay') return openBaixa(t);
+    /* desfazer um pagamento no cartão: volta para a conta e para o valor previsto */
+    if (t.pagoCartao) return desfazerCartao(t);
     t.status = isDone(t) ? 'plan' : 'done';
     put(t); render();
     toast(isDone(t) ? 'Marcado como feito.' : 'Voltou para previsto.');
@@ -735,34 +738,118 @@ function wireRows(root) {
 }
 
 /* Baixar: confirma o valor que de fato saiu ou entrou. Se for diferente do
-   previsto, o orçado do mês passa a usar o valor real e o previsto fica guardado. */
+   previsto, o orçado do mês passa a usar o valor real e o previsto fica guardado.
+   Despesa prevista numa conta pode ter sido paga no cartão de crédito (boleto ou
+   pix pago com o cartão): ela vira compra no cartão escolhido, com a taxa do
+   pagamento, e vai para a fatura certa pelo dia que vira e pelo dia do pagamento
+   do cartão, entrando no orçamento do mês em que essa fatura vence. */
+const TAXA_CARTAO = 5;   /* % sugerida; o app lembra a última usada em cada cartão */
+const taxaDe = id => CFG.taxaCartao?.[id] ?? TAXA_CARTAO;
+const fmtPct = n => String(Math.round(n * 100) / 100).replace('.', ',');
+const lerPct = s => { const n = parseFloat(String(s || '').replace(',', '.')); return isNaN(n) || n < 0 ? 0 : Math.min(n, 100); };
 function openBaixa(t) {
   const prev = t.cents;
   const verbo = t.kind === 'in' ? 'recebido' : 'pago';
+  const podeCartao = t.kind === 'out' && !isCard(t.acct) && cards().length > 0;
+  let modo = 'conta';
+  let cartao = isCard(CFG.ultCartaoPag) ? CFG.ultCartaoPag : cards()[0]?.id;
   openSheet({
     title: 'Baixar', right: 'Confirmar', onRight: salvar,
     html: `
       <p class="note" style="margin:0 2px 12px;font-size:12.5px"><b>${esc(t.note || catName(t.cat))}</b> · previsto ${money(t.planCents || prev)}${t.useParts && t.parts?.length ? ` (soma de ${t.parts.length} itens)` : ''}</p>
-      <div class="field"><label>Valor ${verbo}</label>
+      ${podeCartao ? `<div class="field"><label>Como pagou?</label>
+        <div class="seg" id="b-modo" style="margin-bottom:4px">
+          <button data-m="conta" aria-pressed="true">Na conta</button>
+          <button data-m="cartao" aria-pressed="false">No cartão de crédito</button></div></div>
+      <div id="b-cartao" hidden>
+        <div class="field"><label>Cartão</label>
+          <div class="chips" id="b-cards">${cards().map(a => `<button class="chip sm" data-card="${a.id}" aria-pressed="${a.id === cartao}">${esc(a.name)}</button>`).join('')}</div></div>
+        <div class="field"><label>Taxa do pagamento no cartão (%)</label>
+          <input id="b-taxa" type="text" inputmode="decimal" value="${fmtPct(taxaDe(cartao))}">
+          <p class="note">Pagar boleto ou pix com cartão costuma custar de 3% a 5% à vista, conforme o app; parcelado custa mais. Antes de pagar, confira o total no app.</p></div>
+      </div>` : ''}
+      <div class="field"><label id="b-vlab">Valor ${verbo}</label>
         <input id="b-val" type="text" inputmode="decimal" value="${fmtCents(prev)}"></div>
-      <div class="field"><label>Data</label><input type="date" id="b-date" value="${t.date}"></div>
+      <div class="field"><label id="b-dlab">Data</label><input type="date" id="b-date" value="${t.date}">
+        <p class="hint" id="b-fat" hidden></p></div>
       <button class="btn" id="b-ok">Confirmar ${verbo}</button>
       <div style="height:8px"></div>`,
     after: () => {
       $('#b-ok').onclick = salvar;
+      if (podeCartao) {
+        $('#b-modo').querySelectorAll('[data-m]').forEach(b => b.onclick = () => trocarModo(b.dataset.m));
+        $('#b-cards').querySelectorAll('[data-card]').forEach(b => b.onclick = () => {
+          cartao = b.dataset.card;
+          $('#b-cards').querySelectorAll('[data-card]').forEach(x => x.setAttribute('aria-pressed', x.dataset.card === cartao));
+          $('#b-taxa').value = fmtPct(taxaDe(cartao)); comTaxa(); previa();
+        });
+        $('#b-taxa').oninput = () => { comTaxa(); previa(); };
+        $('#b-val').oninput = previa;
+        $('#b-date').oninput = previa;
+      }
       setTimeout(() => { const i = $('#b-val'); i?.focus(); i?.select(); }, 120);
     }
   });
+  function trocarModo(m) {
+    modo = m;
+    $('#b-modo').querySelectorAll('[data-m]').forEach(x => x.setAttribute('aria-pressed', x.dataset.m === m));
+    const noCartao = m === 'cartao';
+    $('#b-cartao').hidden = !noCartao;
+    $('#b-vlab').textContent = noCartao ? 'Total no cartão (conta + taxa)' : `Valor ${verbo}`;
+    $('#b-dlab').textContent = noCartao ? 'Data do pagamento no cartão' : 'Data';
+    $('#b-ok').textContent = noCartao ? 'Lançar no cartão' : `Confirmar ${verbo}`;
+    if (noCartao) comTaxa(); else $('#b-val').value = fmtCents(prev);
+    previa();
+  }
+  /* o total sugerido é o previsto mais a taxa; dá para digitar o total exato do app */
+  function comTaxa() { $('#b-val').value = fmtCents(Math.round(prev * (1 + lerPct($('#b-taxa').value) / 100))); }
+  /* antes de confirmar: em que fatura cai, quanto ela fica e de que mês sai o gasto */
+  function previa() {
+    const el = $('#b-fat');
+    if (modo !== 'cartao' || !cartao) { el.hidden = true; return; }
+    const a = byId(cartao), date = $('#b-date').value || t.date, c = toCentsBR($('#b-val').value);
+    const fat = faturaYM(a, date), venc = venceISO(a, fat), antes = faturaTotal(a, fat, false);
+    const mesNovo = venceYM(a, fat), mesAntes = bm(t), taxa = c - prev;
+    el.hidden = false;
+    el.innerHTML = `Cai na fatura do ${esc(a.name)} que vence em <b>${fmtD(venc)}</b>: ela vai de ${money(antes)} para <b>${money(antes + c)}</b>.`
+      + (taxa > 0 ? ` Taxa: ${money(taxa)}.` : '')
+      + (mesNovo !== mesAntes ? ` O gasto sai de ${ymShort(mesAntes)} e entra no orçamento de ${ymShort(mesNovo)}.` : '')
+      + (faturaPaga(a, fat) > 0 ? ' <span style="color:var(--out)">Essa fatura já tem pagamento lançado: o valor novo fica em aberto nela.</span>' : '')
+      + (a.closeOk ? '' : ' <span style="color:var(--out)">O dia que vira deste cartão ainda não foi conferido (Contas).</span>');
+  }
   function salvar() {
     const c = toCentsBR($('#b-val').value);
     if (!c) return toast('Informe o valor.');
     const date = $('#b-date').value || t.date;
+    if (modo === 'cartao') {
+      if (!cartao) return toast('Escolha o cartão.');
+      const novo = { ...t, acct: cartao, cents: c, date }; delete novo.fatYM;
+      if (t.proj) {
+        const falta = projFalta([novo], [t.id]);
+        if (falta.length) return bloqueioProj(falta, () => noCartao(c, date), () => openBaixa(t));
+      }
+      return noCartao(c, date);
+    }
     /* despesa de projeto que ficou maior: precisa caber no orçamento do mês */
     if (t.proj && t.kind === 'out') {
       const falta = projFalta([{ ...t, cents: c, date }], [t.id]);
       if (falta.length) return bloqueioProj(falta, () => aplicar(c, date), () => openBaixa(t));
     }
     aplicar(c, date);
+  }
+  function noCartao(c, date) {
+    /* lembra a taxa que de fato foi cobrada (o total digitado manda) */
+    const a = byId(cartao), pct = c > prev ? Math.round((c / prev - 1) * 10000) / 100 : lerPct($('#b-taxa')?.value);
+    /* guarda como era, para "voltar para previsto" desfazer tudo */
+    t.pagoCartao = { conta: t.acct, previsto: prev, taxaCents: Math.max(0, c - prev), pct, dataAntes: t.date,
+      planAntes: t.planCents ?? null, mainAntes: t.mainCents ?? null, partsAntes: !!t.useParts };
+    if (!t.planCents) t.planCents = prev;
+    t.acct = cartao; t.cents = c; t.mainCents = c; t.date = date; t.status = 'done';
+    if (t.useParts) t.useParts = false;
+    delete t.fatYM;   /* a fatura sai do dia que vira do cartão */
+    CFG.taxaCartao = { ...(CFG.taxaCartao || {}), [cartao]: pct }; CFG.ultCartaoPag = cartao; saveCfg();
+    put(t); closeSheet(); render();
+    toast(`Lançado no ${a.name}: fatura que vence em ${fmtD(venceISO(a, faturaYM(a, date)))}.`);
   }
   function aplicar(c, date) {
     if (c !== prev) {
@@ -777,6 +864,19 @@ function openBaixa(t) {
     put(t); closeSheet(); render();
     toast(c !== prev ? `Baixado com ${money(c)}. Orçado ajustado.` : `Marcado como ${verbo}.`);
   }
+}
+/* desfaz o pagamento no cartão: volta para a conta de antes, como previsto, com o valor e a data de antes */
+function desfazerCartao(t) {
+  const p = t.pagoCartao;
+  if (!confirm(`Desfazer o pagamento no cartão? O lançamento volta para ${acctName(p.conta)} como previsto, com ${money(p.previsto)}.`)) return;
+  t.acct = p.conta; t.cents = p.previsto; t.status = 'plan';
+  if (p.dataAntes) t.date = p.dataAntes;
+  if (p.planAntes == null) delete t.planCents; else t.planCents = p.planAntes;
+  if (p.mainAntes == null) delete t.mainCents; else t.mainCents = p.mainAntes;
+  t.useParts = p.partsAntes;
+  delete t.pagoCartao; delete t.fatYM;
+  put(t); render();
+  toast(`Voltou para previsto em ${acctName(p.conta)}.`);
 }
 
 /* ========================= avisos do dia ========================= */
@@ -2468,6 +2568,8 @@ function stepDetails(isEdit) {
       const old = byId(draft.id);
       if (old && (old.date !== draft.date || old.acct !== draft.acct)) delete draft.fatYM;
     }
+    /* pago no cartão e depois trocado para uma conta na edição: deixa de ser pagamento no cartão */
+    if (draft.pagoCartao && !isCard(draft.acct)) delete draft.pagoCartao;
     /* projeto só vale para despesa, e despesa de projeto não abate da reserva */
     if (draft.kind !== 'out') { delete draft.proj; delete draft.projItem; }
     if (draft.proj) draft.res = false;

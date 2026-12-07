@@ -61,7 +61,16 @@ const MANUAL = [
   { id: 'baixar', s: 'Lançar', t: 'Dar baixa: marcar que aconteceu', k: 'baixa baixar pago recebido realizado previsto círculo bolinha valor diferente confirmar',
     h: `<ol class="passos"><li>Na lista, toque no <b>círculo à esquerda</b> do lançamento previsto.</li>
       <li>Confira o valor e a data reais e salve.</li></ol>
-      <p>Se o valor real for diferente, o lançamento fica com o valor real e o app guarda o previsto original. Tocar no círculo de um realizado volta ele para previsto.</p>` },
+      <p>Se o valor real for diferente, o lançamento fica com o valor real e o app guarda o previsto original. Tocar no círculo de um realizado volta ele para previsto.</p>
+      <p>Pagou a conta com o cartão de crédito? Veja <b>Paguei uma conta prevista no cartão</b>.</p>` },
+  { id: 'baixa-cartao', s: 'Lançar', t: 'Paguei uma conta prevista no cartão', k: 'pagar conta boleto pix cartão crédito taxa juros fatura previsto baixa trocar cartão',
+    h: `<ol class="passos"><li>Toque no <b>círculo à esquerda</b> da despesa prevista.</li>
+      <li>Em <b>Como pagou?</b>, escolha <b>No cartão de crédito</b> e o cartão.</li>
+      <li>Confira a taxa e o total. O app sugere o previsto mais 5%; troque pela taxa ou pelo total exato que o app de pagamento mostrar.</li>
+      <li>Veja em que fatura a compra cai e toque em <b>Lançar no cartão</b>.</li></ol>
+      <p>A despesa vira compra no cartão escolhido. Pelo dia que vira e pelo dia do pagamento do cartão, ela entra na fatura certa e passa para o orçamento do mês em que essa fatura vence. O valor previsto e a taxa ficam anotados no lançamento.</p>
+      <p>A taxa de pagar boleto ou pix com cartão costuma ficar entre 3% e 5% à vista, conforme o app; parcelado custa mais. O app lembra a última taxa usada em cada cartão.</p>
+      <p>Errou? Toque de novo no círculo: o lançamento volta para a conta de antes, como previsto, com o valor e a data de antes.</p>` },
   { id: 'editar', s: 'Lançar', t: 'Corrigir ou excluir um lançamento', k: 'editar alterar mudar apagar excluir errado corrigir',
     h: `<p>Toque no lançamento para abrir a edição, mude o que precisar e toque em <b>Salvar</b>.</p>
       <p>Para apagar, use <b>Excluir</b> no fim da tela. Numa série ou parcelado, o app pergunta se exclui só este ou também os próximos. Excluiu sem querer? Veja a <b>Lixeira</b>.</p>`,
@@ -99,6 +108,8 @@ const MANUAL = [
     ir: ['Abrir projetos', () => openProjList()] },
   { id: 'fluxo', s: 'Orçamento', t: 'Fluxo + mensais', k: 'fluxo mensais acumulado planilha ponto de partida',
     h: `<p>É o acumulado do planejado, como na planilha: parte de um saldo inicial e soma, mês a mês, o total orçado menos a reserva e os projetos que ainda restam.</p>
+      <p>Por isso ele não é igual à <b>Sobra prevista</b>: a sobra é só do mês, e o fluxo + mensais carrega os meses anteriores. A conta é: fluxo + mensais do mês = o do mês anterior + a sobra prevista do mês.</p>
+      <p>Ele também não bate com o saldo das contas no meio do mês: o saldo é o de hoje, e o fluxo + mensais já conta tudo o que ainda está previsto até o fim do mês.</p>
       <p>Aparece no resumo da guia Mês e em cada mês da Projeção. O ponto de partida fica em Ajustes › Outras despesas.</p>` },
 
   /* ---------------- contas e cartões ---------------- */
