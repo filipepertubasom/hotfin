@@ -150,7 +150,7 @@ function telaPin(msg = '') {
   const el = camadaTrava();
   teclado(el, {
     titulo: 'Digite seu PIN', sub: msg || (esperaPin() ? msgEspera() : esc(CFG.who || '')),
-    rodape: '<button class="link" id="tv-esq">Esqueci o PIN</button>',
+    rodape: '<button class="link" id="tv-esq">Esqueci o PIN</button><div class="tv-ver">' + versaoTexto() + '</div>',
     fim: async p => {
       if (esperaPin()) { tvSub(msgEspera(), true); return false; }
       if (await pinConfere(p)) { CFG.pinErros = null; saveCfg(); destrancar(); return true; }
@@ -162,7 +162,7 @@ function telaPin(msg = '') {
 function tvForm(html) {
   _tec = null;
   const el = camadaTrava();
-  el.innerHTML = `<div class="tv tv-form"><div class="tv-ic">${SVG_CAD}</div>${html}<p class="tv-msg" id="tv-msg"></p></div>`;
+  el.innerHTML = `<div class="tv tv-form"><div class="tv-ic">${SVG_CAD}</div>${html}<p class="tv-msg" id="tv-msg"></p><div class="tv-ver">${versaoTexto()}</div></div>`;
   return el;
 }
 const tvMsg = (m, erro = true) => { const p = document.getElementById('tv-msg'); if (p) { p.textContent = m; p.classList.toggle('err', erro); } };

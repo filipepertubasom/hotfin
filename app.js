@@ -9,6 +9,10 @@
    
 'use strict';
 
+/* a cada publicação: mudar aqui e o nome do cache no sw.js */
+const VERSAO = { n: '19', data: '27/12/2026' };
+const versaoTexto = () => `Versão ${VERSAO.n} · ${VERSAO.data}`;
+
 /* ========================= util ========================= */
 const $ = (s, r = document) => r.querySelector(s);
 const uid = () => (crypto.randomUUID ? crypto.randomUUID()
@@ -768,7 +772,10 @@ function go(tab, lembrei) {
    aberta" ou "ir para a guia de antes". Na guia Mês, sem nada aberto, pergunta antes
    de sair e esvazia o histórico; aí a próxima volta sai do app pelo próprio Android.
    As entradas são repostas num toque, porque o Chrome pula as criadas sem toque. */
-const ANDROID = /Android/i.test(navigator.userAgent);
+/* com "Site para computador" ligado, o Chrome do Android se apresenta como computador
+   Linux: por isso vale também aparelho de toque que não seja da Apple nem Windows */
+const ANDROID = /Android/i.test(navigator.userAgent) || navigator.userAgentData?.platform === 'Android'
+  || (navigator.maxTouchPoints > 0 && !/iPhone|iPad|iPod|Macintosh|Windows/i.test(navigator.userAgent));
 const VOLTAS = 15;
 const TELAS = [];   /* guias por onde a pessoa passou, com o mês e o filtro que estavam */
 let _saida = false, _calado = false;
@@ -2284,6 +2291,9 @@ function renderAjustes() {
         <button class="set-row" id="s-lixo">
           <div><div class="k">Lixeira</div><div class="d">excluídos nos últimos ${LIXO_DIAS} dias e quem excluiu</div></div>
           <span class="v">${nLixo || 'vazia'}</span></button>
+        <button class="set-row" id="s-versao">
+          <div><div class="k">Versão ${VERSAO.n}</div><div class="d">de ${VERSAO.data} · voltar do Android ${ANDROID ? 'ligado' : 'não se aplica neste aparelho'}</div></div>
+          <span class="v">atualizar</span></button>
       </div>
     </div>
 
@@ -2393,6 +2403,7 @@ function renderAjustes() {
 
   $('#s-pend').onclick = openPendencias;
   $('#s-proj').onclick = openProjList;
+  $('#s-versao').onclick = procurarVersao;
   $('#s-lixo').onclick = openLixeira;
   $('#s-pin').onclick = abrirPinAjustes;
   $('#s-email').onclick = () => (CFG.email && CFG.emailOk ? trocarEmail() : cadastrarEmail());
@@ -3622,6 +3633,32 @@ function askNewBook() {
   }
 }
 
+/* ========================= versão nova ========================= */
+/* Quando a versão nova termina de baixar, o app recarrega sozinho, mas só com
+   nenhuma tela aberta nem campo em uso, para não perder o que está sendo digitado. */
+function ligarAtualizacao() {
+  const sw = navigator.serviceWorker, tinha = !!sw.controller;
+  let marcada = false;
+  const abrirNova = () => {
+    const usando = $('#sheet').classList.contains('on') || document.activeElement?.matches?.('input, textarea') || syncing;
+    if (usando) return setTimeout(abrirNova, 3000);
+    location.reload();
+  };
+  sw.addEventListener('controllerchange', () => { if (tinha && !marcada) { marcada = true; abrirNova(); } });
+  addEventListener('load', () => sw.register('sw.js').catch(() => { }));
+  /* app que ficou aberto em segundo plano: procura versão ao voltar */
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) sw.getRegistration().then(r => r?.update()).catch(() => { }); });
+}
+async function procurarVersao() {
+  toast('Procurando versão nova…');
+  try {
+    const r = await navigator.serviceWorker.getRegistration();
+    if (!r) return location.reload();
+    await r.update();
+    toast(r.installing || r.waiting ? 'Versão nova encontrada. O app vai recarregar sozinho.' : `Você já está na mais nova: ${versaoTexto().toLowerCase()}.`);
+  } catch (e) { toast('Não deu para procurar agora. Confira a internet.'); }
+}
+
 /* ========================= boot ========================= */
 loadLocal();
 applyTheme();
@@ -3644,7 +3681,7 @@ const invited = readInvite();
 render();
 ligarVoltar();
 
-if ('serviceWorker' in navigator) addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => { }));
+if ('serviceWorker' in navigator) ligarAtualizacao();
 if (CFG.scriptUrl) {
   if (!invited) setTimeout(() => sync(), 1200);
   addEventListener('visibilitychange', () => { if (!document.hidden) sync(); });

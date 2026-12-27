@@ -1,5 +1,5 @@
 /* Cache simples: o app abre offline; os dados moram no proprio aparelho. */
-const CACHE = 'caderneta-v18';
+const CACHE = 'caderneta-v19';
 const ASSETS = ['./', './index.html', './app.js', './manual.js', './trava.js', './conferir.js', './qrcode.js', './xlsx.js', './manifest.webmanifest',
                 './icon-192.png', './icon-512.png'];
 
@@ -7,9 +7,14 @@ self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS.map(u => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', e => {
-  e.waitUntil(caches.keys()
-    .then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k))))
-    .then(() => self.clients.claim()));
+  e.waitUntil((async () => {
+    const ks = await caches.keys();
+    await Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)));
+    await self.clients.claim();
+    /* ate a v18 a pagina nao recarregava sozinha quando chegava versao nova */
+    if (ks.some(k => /^caderneta-v1[0-8]\b/.test(k)))
+      for (const c of await self.clients.matchAll({ type: 'window' })) c.navigate(c.url).catch(() => { });
+  })());
 });
 self.addEventListener('fetch', e => {
   const url = new URL(e.request.url);
