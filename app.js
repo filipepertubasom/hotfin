@@ -197,7 +197,7 @@ function juntar(base, mine, theirs) {
     /* sem a versão de origem (registro criado antes desta versão do app):
        vale o mais recente; ids fixos (exemplos, projetos migrados, descartes) sem aviso */
     if (!deleNovo) return { manter: true };
-    if ((mine.updatedAt || 0) <= 1 || mine.t === 'pend' || String(mine.id).startsWith('proj-')) return { rec: theirs };
+    if ((mine.updatedAt || 0) <= 1 || mine.t === 'pend' || mine.t === 'conf' || String(mine.id).startsWith('proj-')) return { rec: theirs };
     const dif = camposDe(mine, theirs).filter(k => !mesmo(mine[k], theirs[k]));
     return { rec: theirs, conflito: dif.length ? { tipo: 'campos', campos: dif, quem, venceu: 'outro', perdeu: copia(mine) } : null };
   }
@@ -425,7 +425,17 @@ function paintSyncState() { if (state.tab === 'ajustes') renderAjustes(); }
 
 /* ========================= cálculos ========================= */
 const isDone = t => t.status !== 'plan';
-const toCentsBR = s => { const n = parseFloat(String(s || '').replace(/\s|R\$/g, '').replace(/\./g, '').replace(',', '.')); return isNaN(n) ? 0 : Math.round(n * 100); };
+/* valor digitado -> centavos. Aceita 1.234,56, 1234,56 e também 10.50: em alguns
+   teclados só há ponto. Ponto só separa milhar quando forma grupos de 3 (1.234). */
+function toCentsBR(txt) {
+  let s = String(txt || '').replace(/[^\d.,-]/g, '');
+  const v = s.lastIndexOf(','), p = s.lastIndexOf('.');
+  if (v >= 0 && p >= 0) s = v > p ? s.replace(/\./g, '').replace(',', '.') : s.replace(/,/g, '');
+  else if (v >= 0) s = s.replace(',', '.');
+  else if (/^-?[1-9]\d{0,2}(\.\d{3})+$/.test(s)) s = s.replace(/\./g, '');
+  const n = parseFloat(s);
+  return isNaN(n) ? 0 : Math.round(n * 100);
+}
 const partsSum = t => (t.parts || []).reduce((s, p) => s + (p.cents || 0), 0);
 
 /* mês do orçamento: compra no cartão pertence ao mês em que a fatura vence,
@@ -597,17 +607,18 @@ function totals(list) {
   return { in: i, out: o, planIn: pi, planOut: po, net: i - o, netAll: (i + pi) - (o + po) };
 }
 
+/* quanto um lançamento soma ou tira de uma conta */
+function efeitoConta(t, id) {
+  let v = 0;
+  if (t.acct === id) v += t.kind === 'in' ? t.cents : -t.cents;   /* despesa, transferência ou pagamento de fatura */
+  if (t.kind === 'xfer' && t.to === id) v += t.cents;
+  return v;
+}
 /* saldo de uma conta: só o que já aconteceu */
 function acctBalance(id) {
   const a = byId(id); if (!a) return 0;
   let b = a.openCents || 0;
-  for (const t of txs()) {
-    if (!isDone(t)) continue;
-    if (t.kind === 'in' && t.acct === id) b += t.cents;
-    if (t.kind === 'out' && t.acct === id) b -= t.cents;
-    if (t.kind === 'xfer') { if (t.acct === id) b -= t.cents; if (t.to === id) b += t.cents; }
-    if (t.kind === 'pay' && t.acct === id) b -= t.cents;   /* pagamento de fatura */
-  }
+  for (const t of txs()) if (isDone(t)) b += efeitoConta(t, id);
   return b;
 }
 const saldoContas = () => banks().reduce((s, a) => s + acctBalance(a.id), 0);
@@ -657,7 +668,24 @@ const faturaAberta = (a, ym) => faturaTotal(a, ym, false) - faturaPaga(a, ym);
 
 /* ---------- projeção ---------- */
 /* Para cada mês: entra o previsto, sai o previsto, e vencem as faturas do cartão.
-   O mês corrente parte do saldo real de hoje. */
+   O mês corrente parte do saldo real de hoje e leva também o que ficou para trás:
+   previstos sem baixa e faturas em aberto de meses anteriores, até 90 dias atrás,
+   como nos avisos da guia Mês. Mais antigo que isso fica em Pendências. */
+const ATRASO_DIAS = 90;
+function atrasadosAntes(ym) {
+  const desde = isoAdd(todayISO(), -ATRASO_DIAS);
+  let s = 0;
+  for (const t of txs()) {
+    if (isDone(t) || isCard(t.acct) || t.date < desde || ymOf(t.date) >= ym) continue;
+    if (t.kind === 'in') s += t.cents;
+    else if (t.kind === 'out') s -= t.cents;
+  }
+  for (const a of cards()) for (let k = -4; k < 0; k++) {
+    const comp = compFor(a, shiftYM(ym, k)), ab = faturaAberta(a, comp);
+    if (ab > 0 && venceISO(a, comp) >= desde) s -= ab;
+  }
+  return s;
+}
 function projetar(meses = HORIZONTE) {
   const base = ymOf(todayISO());
   let saldo = saldoContas();
@@ -679,9 +707,9 @@ function projetar(meses = HORIZONTE) {
       if (aberto > 0) fat += aberto;
     }
 
-    const ini = saldo;
-    saldo = ini + ent - sai - fat - res - pr;
-    out.push({ ym, ini, ent, sai, fat, res, pr, fim: saldo });
+    const ini = saldo, atr = k === 0 ? atrasadosAntes(ym) : 0;
+    saldo = ini + ent - sai - fat - res - pr + atr;
+    out.push({ ym, ini, ent, sai, fat, res, pr, atr, fim: saldo });
   }
   return out;
 }
@@ -923,7 +951,7 @@ function desfazerCartao(t) {
 /* O que passou da data e segue como previsto (pode ter sido esquecido) e o que
    vence ou entra nos próximos 7 dias. Compras no cartão entram pela fatura. */
 function avisos() {
-  const td = todayISO(), ate = isoAdd(td, 7), desde = isoAdd(td, -90);
+  const td = todayISO(), ate = isoAdd(td, 7), desde = isoAdd(td, -ATRASO_DIAS);
   const it = [];
   for (const t of txs()) {
     if (isDone(t) || t.kind === 'pay') continue;
@@ -1923,7 +1951,7 @@ function renderProjecao() {
     <button class="pm${k === 0 ? ' now' : ''}" data-ym="${x.ym}">
       <span class="mn">${ymShort(x.ym)}</span>
       <span class="flow">
-        <span class="l1">+${bare(x.ent)} · −${bare(x.sai)}${x.fat ? ` · fatura ${bare(x.fat)}` : ''}${x.res ? ` · reserva ${bare(x.res)}` : ''}${x.pr ? ` · projetos ${bare(x.pr)}` : ''}</span>
+        <span class="l1">+${bare(x.ent)} · −${bare(x.sai)}${x.fat ? ` · fatura ${bare(x.fat)}` : ''}${x.res ? ` · reserva ${bare(x.res)}` : ''}${x.pr ? ` · projetos ${bare(x.pr)}` : ''}${x.atr ? ` · atrasados ${x.atr > 0 ? '+' : '−'}${bare(Math.abs(x.atr))}` : ''}</span>
         ${x.fm !== null ? `<span class="l1" style="display:block">fluxo + mensais ${bare(x.fm)}</span>` : ''}
       </span>
       <span class="sal ${x.fim < 0 ? 'neg' : ''}">${bare(x.fim)}</span>
@@ -1943,7 +1971,7 @@ function renderProjecao() {
     <div class="sect">
       <div class="sect-h"><h2>Saldo esperado</h2><span class="link">fim de cada mês</span></div>
       <div class="rows proj">${rows}</div>
-      <p class="note">O número à direita parte do saldo real de hoje nas contas e aplica o que ainda está previsto. O "fluxo + mensais" é o da planilha: acumula o total orçado de cada mês menos a reserva e o orçamento de projetos que ainda restam, a partir do ponto de partida em Ajustes.</p>
+      <p class="note">O número à direita parte do saldo real de hoje nas contas e aplica o que ainda está previsto. O mês atual inclui os atrasados: previstos sem baixa e faturas em aberto de meses anteriores, até 90 dias atrás. O "fluxo + mensais" é o da planilha: acumula o total orçado de cada mês menos a reserva e o orçamento de projetos que ainda restam, a partir do ponto de partida em Ajustes.</p>
     </div>`;
 
   $('#v-projecao').querySelectorAll('[data-ym]').forEach(b => b.onclick = () => {
@@ -1978,8 +2006,8 @@ function renderContas() {
       </div>`;
     }
     const b = acctBalance(a.id);
-    return `<button class="row" data-acct="${a.id}">
-      <span class="mid"><span class="t1">${esc(a.name)}</span><span class="t2">saldo realizado</span></span>
+    return `<button class="row" data-conta="${a.id}">
+      <span class="mid"><span class="t1" style="display:block">${esc(a.name)}</span><span class="t2" style="display:block">${esc(resumoConferencia(a.id))}</span></span>
       <span class="amt ${b < 0 ? 'o' : ''}">${bare(b)}</span></button>`;
   }).join('');
 
@@ -1998,11 +2026,14 @@ function renderContas() {
     <div class="sect">
       <div class="sect-h"><h2>Contas e cartões</h2></div>
       <div class="rows">${rows || '<div class="empty"><div class="e2">Nenhuma conta cadastrada.</div></div>'}</div>
+      ${banks().length ? '<p class="note">Toque numa conta para ver o extrato dela e conferir com o saldo do banco.</p>' : ''}
     </div>
     <div class="sect"><button class="btn ghost" id="add-acct">Adicionar conta ou cartão</button></div>`;
 
   $('#v-contas').querySelectorAll('[data-acct]').forEach(b =>
     b.onclick = () => openAcct(byId(b.dataset.acct)));
+  $('#v-contas').querySelectorAll('[data-conta]').forEach(b =>
+    b.onclick = () => openConta(b.dataset.conta));
   $('#v-contas').querySelectorAll('[data-pay]').forEach(b =>
     b.onclick = e => { e.stopPropagation(); const a = byId(b.dataset.pay); openPay(a, compFor(a, state.ym)); });
   $('#add-acct').onclick = () => openAcct(null);
@@ -2269,7 +2300,12 @@ function closeSheet() {
   $('#scrim').classList.remove('on');
   $('#sheet').classList.remove('on');
   document.body.style.overflow = '';
+  if (_aoFechar) setTimeout(() => {
+    if ($('#sheet').classList.contains('on')) return;   /* outra tela abriu em seguida: espera ela fechar */
+    const f = _aoFechar; _aoFechar = null; f?.();
+  }, 0);
 }
+let _aoFechar = null;   /* para onde voltar quando a tela atual fechar */
 $('#scrim').onclick = closeSheet;
 
 function askText(title, value, hint, onSave) {
@@ -2314,7 +2350,11 @@ function openEntry(existing, preset = {}) {
       draft.proj = pj.id; draft.res = false;
       if (pj.cat && byId(pj.cat) && !byId(pj.cat).deleted) draft.cat = pj.cat;
     }
-    if (state.selDay) draft.date = dateIn(state.ym, state.selDay);
+    /* lançar de dentro da conferência: conta e tipo já escolhidos, com a data de hoje */
+    if (preset.acct) {
+      draft.acct = preset.acct;
+      if (preset.kind === 'in') { draft.kind = 'in'; draft.cat = cats('in')[0]?.id || ''; }
+    } else if (state.selDay) draft.date = dateIn(state.ym, state.selDay);
     else if (ymOf(todayISO()) !== state.ym) draft.date = dateIn(state.ym, 1);
     /* no mês corrente o normal é lançar o que já aconteceu */
     if (ymOf(draft.date) === ymOf(todayISO()) && draft.date <= todayISO()) draft.status = 'done';
@@ -2601,7 +2641,7 @@ function stepDetails(isEdit) {
     if (!draft.useParts) draft.mainCents = draft.cents;
     if (!draft.cents) return toast('Informe o valor.');
     if (draft.kind === 'xfer' && !draft.to) return toast('Escolha a conta de destino.');
-    if (draft.kind !== 'xfer' && !draft.cat) return toast('Escolha uma categoria.');
+    if (draft.kind !== 'xfer' && draft.kind !== 'pay' && !draft.cat) return toast('Escolha uma categoria.');
 
     /* compra no cartão: mudou a data ou o cartão, a fatura volta a ser calculada pelo dia que vira */
     if (draft.id && draft.fatYM) {
@@ -2742,10 +2782,10 @@ function stepDetails(isEdit) {
 }
 
 /* ========================= pagar fatura ========================= */
-function openPay(card, ym) {
+function openPay(card, ym, conta) {
   const aberto = faturaAberta(card, ym);
   const origem = banks();
-  let sel = origem[0]?.id || '';
+  let sel = conta || origem[0]?.id || '';
   let cents = Math.max(0, aberto);
   const dv = venceISO(card, ym);
 
@@ -2772,8 +2812,7 @@ function openPay(card, ym) {
   });
 
   function salvar() {
-    const v = parseFloat(String($('#p-val').value || '').replace(/\./g, '').replace(',', '.'));
-    const c = isNaN(v) ? 0 : Math.round(v * 100);
+    const c = toCentsBR($('#p-val').value);
     if (!c) return toast('Informe o valor pago.');
     if (!sel) return toast('Escolha a conta de origem.');
     put({
@@ -2792,7 +2831,6 @@ function openAcct(a, voltar) {
     t: 'acct', name: '', kind: 'conta', openCents: 0, closeDay: 28, dueDay: 5,
     limitCents: 0, ord: accts().length, deleted: false
   };
-  const toCents = s => { const n = parseFloat(String(s || '').replace(/\./g, '').replace(',', '.')); return isNaN(n) ? 0 : Math.round(n * 100); };
 
   openSheet({
     title: isNew ? 'Nova conta' : 'Editar conta', right: 'Salvar', onRight: save,
@@ -2851,9 +2889,9 @@ function openAcct(a, voltar) {
     if (d.kind === 'cartao') {
       d.closeDay = clamp(+$('#a-close').value || 28, 1, 31);
       d.dueDay = clamp(+$('#a-due').value || 5, 1, 31);
-      d.limitCents = toCents($('#a-limit').value);
+      d.limitCents = toCentsBR($('#a-limit').value);
       d.closeOk = true;   /* conferido por quem usa o cartão: sai das pendências */
-    } else d.openCents = toCents($('#a-open').value);
+    } else d.openCents = toCentsBR($('#a-open').value);
     put(d);
     if (d.kind === 'cartao' && d.id) fixas = realinharFaturas(d);
     render();
@@ -2915,8 +2953,7 @@ function editCat(c, kind) {
     const n = $('#c-name').value.trim(); if (!n) return toast('Informe o nome.');
     c.name = n;
     if (kind === 'out') {
-      const v = parseFloat(String($('#c-bud').value || '').replace(/\./g, '').replace(',', '.'));
-      c.budgetCents = isNaN(v) ? 0 : Math.round(v * 100);
+      c.budgetCents = toCentsBR($('#c-bud').value);
       if (c._res !== undefined) c.res = c._res;
     }
     delete c._res;

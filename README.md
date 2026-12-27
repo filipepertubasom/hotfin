@@ -1,4 +1,4 @@
-# Caderneta v2 — planejamento e controle financeiro do casal
+# Caderneta — planejamento e controle financeiro do casal
 
 App web instalável no celular. Os dados moram no próprio aparelho (`localStorage`).
 Um Google Apps Script publicado como aplicativo da web faz o correio entre os celulares.
@@ -37,8 +37,19 @@ seguintes.
 ### Projeção
 
 Parte do saldo real de hoje e aplica, mês a mês pelos próximos 12: entradas previstas,
-saídas previstas e faturas a vencer. Mostra o saldo esperado no fim de cada mês e
+saídas previstas e faturas a vencer. O mês atual inclui também os atrasados dos últimos
+90 dias (previstos sem baixa e faturas em aberto de meses anteriores). Mostra o saldo esperado no fim de cada mês e
 destaca o pior mês do período. Tocar num mês abre o extrato dele.
+
+### Conferência com o banco
+
+Em Contas, tocar numa conta abre o extrato dela, com o saldo de cada dia, e o botão
+**Conferir com o banco**. Você digita o saldo do banco e o app compara com o realizado
+até hoje. Igual: grava um registro `conf` (um por conta e por dia). Diferente: aponta os
+suspeitos. Depois da primeira conferência, só entram na busca os lançamentos criados,
+alterados ou excluídos desde a última.
+
+O ajuste de saldo é um lançamento comum, na categoria "Ajuste de saldo", e conta no mês.
 
 ## Como os dados circulam
 
@@ -102,6 +113,9 @@ primeiro plano.
 | `view: *` | cada aba |
 | `lançar / editar` | fluxo de dois passos, status e séries |
 | `pagar fatura` | `openPay()` |
+
+A conferência e o extrato por conta ficam em `conferir.js`; o PIN, em `trava.js`; o
+manual da guia Ajuda, em `manual.js`.
 
 Cores e tipografia ficam nas variáveis CSS no topo do `index.html`, com `:root` para o
 tema claro e `html[data-theme="dark"]` para o escuro.

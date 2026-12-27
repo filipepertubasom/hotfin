@@ -26,7 +26,7 @@ const MANUAL = [
       <li><b>Extrato:</b> todos os lançamentos do mês, com busca e filtros.</li>
       <li><b>Lançar</b> (o + no começo da barra): nova despesa, receita ou transferência.</li>
       <li><b>Projeção:</b> quanto deve haver nas contas no fim de cada um dos próximos 12 meses.</li>
-      <li><b>Contas:</b> saldo das contas, faturas dos cartões e o botão Pagar.</li>
+      <li><b>Contas:</b> saldo e extrato de cada conta, conferência com o banco, faturas dos cartões e o botão Pagar.</li>
       <li><b>Ajuda:</b> este manual.</li></ul>
       <p>No topo, as setas trocam o mês e a engrenagem abre os <b>Ajustes</b>. Bolinha vermelha na engrenagem quer dizer que há pendências.</p>` },
 
@@ -127,7 +127,15 @@ const MANUAL = [
       <p>O pagamento sai do saldo da conta. As compras já contaram no orçamento, então o pagamento não conta de novo como gasto.</p>` },
   { id: 'saldo', s: 'Contas e cartões', t: 'Saldo das contas', k: 'saldo conta quanto tenho depois de pagar',
     h: `<p>A guia Contas soma o saldo realizado das contas e mostra as faturas do mês e quanto fica <b>depois de pagar</b>.</p>
-      <p>O saldo de cada conta é o saldo inicial mais tudo o que já foi realizado nela.</p>` },
+      <p>O saldo de cada conta é o saldo inicial mais tudo o que já foi realizado nela. Toque na conta para ver o extrato dela, com o saldo de cada dia.</p>` },
+  { id: 'conferir', s: 'Contas e cartões', t: 'Conferir o saldo com o banco', k: 'conferir conciliar auditar bater saldo banco diferença errado não bate ajuste extrato da conta',
+    h: `<ol class="passos"><li>Na guia <b>Contas</b>, toque na conta e em <b>Conferir com o banco</b>.</li>
+      <li>Digite o saldo que aparece agora no app do banco, sem o limite do cheque especial nem investimentos.</li>
+      <li>Se for igual, a conta fica marcada como conferida. Se não for, o app mostra a diferença e onde procurar.</li></ol>
+      <p>Ele aponta previstos sem baixa, faturas vencidas sem pagamento, lançamentos com data futura, possíveis repetidos e os que têm o valor exato da diferença. São pistas: confirme no extrato do banco antes de mudar.</p>
+      <p>Da segunda conferência em diante, você só precisa olhar o que mudou desde a última. Uma vez por semana costuma bastar.</p>
+      <p>Não achou a causa? <b>Criar ajuste</b> iguala o saldo com um lançamento em "Ajuste de saldo", que conta no mês. Se descobrir o erro depois, exclua o ajuste.</p>`,
+    ir: ['Abrir Contas', () => go('contas')] },
 
   /* ---------------- extrato e projeção ---------------- */
   { id: 'extrato', s: 'Extrato e Projeção', t: 'Buscar e filtrar no Extrato', k: 'buscar procurar pesquisar filtro previsto realizado pessoa lançamentos',
@@ -135,6 +143,7 @@ const MANUAL = [
       <p>Vale para o mês escolhido no topo.</p>` },
   { id: 'projecao', s: 'Extrato e Projeção', t: 'Projeção dos próximos meses', k: 'futuro previsão saldo esperado pior mês 12 meses',
     h: `<p>Parte do saldo de hoje nas contas e aplica tudo o que está previsto, mês a mês, pelos próximos 12 meses. Mostra o <b>pior mês</b> e o saldo esperado no fim de cada mês.</p>
+      <p>O mês atual inclui os <b>atrasados</b>: previstos sem baixa e faturas em aberto de meses anteriores, até 90 dias atrás.</p>
       <p>Toque num mês para abrir o extrato dele.</p>` },
 
   /* ---------------- compartilhar ---------------- */
