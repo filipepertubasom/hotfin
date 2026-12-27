@@ -334,3 +334,77 @@ function bateu(id, banco, ajuste) {
     after: () => { $('#bt-ext').onclick = () => openConta(id); }
   });
 }
+
+/* ========================= juntar contas ========================= */
+/* Duas contas do app que na vida real são uma só. Os lançamentos da que sai passam
+   para a que fica, inclusive os previstos; transferência entre as duas não existiu
+   no banco e é excluída. O saldo inicial não é somado: a conta é a mesma, então
+   vale um só, e a pessoa confirma qual. */
+function planoJuntar(sai, fica) {
+  const mudam = [], entre = [];
+  for (const t of txs()) {
+    const de = t.acct === sai, para = t.to === sai, antes = t.pagoCartao?.conta === sai;
+    if (t.kind === 'xfer' && ((de && t.to === fica) || (para && t.acct === fica))) entre.push(t);
+    else if (de || para || antes) mudam.push(t);
+  }
+  const a = byId(sai).openCents || 0, b = byId(fica).openCents || 0, td = todayISO();
+  const efeito = [...mudam, ...entre].reduce((s, t) => isDone(t) && t.date <= td && !entre.includes(t) ? s + efeitoConta(t, sai) : s, 0)
+    + txs().reduce((s, t) => isDone(t) && t.date <= td && !entre.includes(t) ? s + efeitoConta(t, fica) : s, 0);
+  return { mudam, entre, a, b, inicial: b || a, efeito };
+}
+function aplicarJuntar(sai, fica, inicial) {
+  const { mudam, entre } = planoJuntar(sai, fica), A = byId(sai), B = byId(fica);
+  for (const t of mudam) {
+    if (t.acct === sai) t.acct = fica;
+    if (t.to === sai) t.to = fica;
+    if (t.pagoCartao?.conta === sai) t.pagoCartao = { ...t.pagoCartao, conta: fica };
+  }
+  for (const t of entre) t.deleted = true;
+  B.openCents = inicial;
+  B.ord = Math.min(A.ord ?? 0, B.ord ?? 0);   /* se a que sai era a primeira, a que fica passa a ser a sugerida ao lançar */
+  A.deleted = true;
+  const confs = confsDe(sai); confs.forEach(c => { c.deleted = true; });
+  putMany([...mudam, ...entre, B, A, ...confs]);
+  return mudam.length;
+}
+function juntarContas(sai, voltar) {
+  const A = byId(sai), outras = banks().filter(x => x.id !== sai);
+  let fica = outras.length === 1 ? outras[0].id : '';
+  desenha();
+  function desenha() {
+    const B = byId(fica), p = B && planoJuntar(sai, fica);
+    openSheet({
+      title: 'Juntar contas', left: 'Voltar', onLeft: voltar,
+      html: `
+        <p class="note" style="margin:0 2px 12px;font-size:12.5px"><b>${esc(A.name)}</b> deixa de existir, e tudo o que está nela passa para a conta que você escolher.</p>
+        <div class="field"><label>Conta que fica</label>
+          <div class="chips" id="jc-para" style="flex-wrap:wrap">${outras.map(x => `<button class="chip sm" data-jc="${x.id}" aria-pressed="${x.id === fica}">${esc(x.name)}</button>`).join('')}</div></div>
+        ${p ? `<div class="card" style="padding:4px 13px 11px"><div class="orc" style="border-top:0;margin-top:0">
+            <div><span>Lançamentos que mudam de conta</span><span class="num">${p.mudam.length}</span></div>
+            ${p.entre.length ? `<div><span>Transferências entre as duas, excluídas</span><span class="num">${p.entre.length}</span></div>` : ''}
+            <div><span>Saldo hoje em ${esc(A.name)}</span><span class="num">${bare(saldoAte(sai, todayISO()))}</span></div>
+            <div><span>Saldo hoje em ${esc(B.name)}</span><span class="num">${bare(saldoAte(fica, todayISO()))}</span></div>
+            <div class="tot"><span>Saldo depois de juntar</span><span class="num" id="jc-saldo"></span></div></div></div>
+          <div class="field" style="margin-top:12px"><label>Saldo inicial da conta (R$)</label>
+            <input id="jc-ini" type="text" inputmode="decimal" value="${fmtCents(p.inicial)}">
+            <p class="note">${p.a && p.b ? `As duas têm saldo inicial: ${esc(A.name)} ${money(p.a)} e ${esc(B.name)} ${money(p.b)}. Como é a mesma conta, vale um só: sugeri o de ${esc(B.name)}.`
+              : p.a || p.b ? `Só ${esc(p.b ? B.name : A.name)} tinha saldo inicial, então mantive esse.` : 'Nenhuma das duas tem saldo inicial.'}</p></div>
+          <button class="btn ghost" id="jc-copia">Baixar uma cópia antes</button>
+          <button class="btn" id="jc-ok">Juntar em ${esc(B.name)}</button>
+          <p class="note">Vale para todos os celulares deste orçamento. Para desfazer, só com a cópia em JSON ou lançamento por lançamento.</p>` : ''}
+        <div style="height:8px"></div>`,
+      after: () => {
+        $('#jc-para').querySelectorAll('[data-jc]').forEach(b => b.onclick = () => { fica = b.dataset.jc; desenha(); });
+        if (!p) return;
+        const conta = () => { $('#jc-saldo').textContent = money(toCentsBR($('#jc-ini').value) + p.efeito); };
+        $('#jc-ini').oninput = conta; conta();
+        $('#jc-copia').onclick = () => { doExport(); toast('Cópia baixada.'); };
+        $('#jc-ok').onclick = () => {
+          if (!confirm(`Juntar ${A.name} em ${B.name}? ${p.mudam.length} lançamento${p.mudam.length === 1 ? ' muda' : 's mudam'} de conta.`)) return;
+          const n = aplicarJuntar(sai, fica, toCentsBR($('#jc-ini').value));
+          render(); openConta(fica); toast(`Contas juntas. ${n} lançamento${n === 1 ? '' : 's'} em ${B.name}.`);
+        };
+      }
+    });
+  }
+}

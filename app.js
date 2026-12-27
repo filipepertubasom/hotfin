@@ -2843,10 +2843,12 @@ function openAcct(a, voltar) {
       <div class="field"><label>Nome</label><input id="a-name" value="${esc(d.name)}" placeholder="ex.: Nubank"></div>
       <div id="a-extra"></div>
       <button class="btn" id="a-save">Salvar</button>
+      ${!isNew && a.kind !== 'cartao' && banks().length > 1 ? '<button class="btn ghost" id="a-junta">É a mesma que outra conta: juntar</button>' : ''}
       ${isNew ? '' : '<button class="btn danger" id="a-del">Remover</button>'}
       <div style="height:8px"></div>`,
     after: () => {
       paint();
+      $('#a-junta')?.addEventListener('click', () => juntarContas(a.id, () => openAcct(byId(a.id), voltar)));
       $('#aseg').querySelectorAll('button').forEach(b => b.onclick = () => {
         d.kind = b.dataset.k;
         $('#aseg').querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', x.dataset.k === d.kind));

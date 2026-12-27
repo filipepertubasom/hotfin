@@ -117,6 +117,13 @@ const MANUAL = [
     h: `<p>Na guia <b>Contas</b>, toque em <b>Adicionar conta ou cartão</b>.</p>
       <p>Para conta, informe o <b>saldo inicial</b>. Para cartão, o <b>dia que vira</b>, o <b>dia do pagamento</b> e, se quiser, o limite.</p>`,
     ir: ['Abrir Contas', () => go('contas')] },
+  { id: 'juntar', s: 'Contas e cartões', t: 'Juntar duas contas que são a mesma', k: 'juntar unir mesclar conta repetida duplicada mesma conta corrente banco',
+    h: `<p>Se o app tem duas contas que no banco são uma só, junte em vez de remover: remover deixa os lançamentos dela fora do saldo.</p>
+      <ol class="passos"><li>Em <b>Contas</b>, toque na conta que vai sair e em <b>Editar conta</b>.</li>
+      <li>Toque em <b>É a mesma que outra conta: juntar</b> e escolha a que fica.</li>
+      <li>Baixe a cópia, confira o saldo inicial e confirme.</li></ol>
+      <p>Os lançamentos, inclusive os previstos, passam para a conta que fica. Transferências entre as duas são excluídas. Depois, use <b>Conferir com o banco</b>.</p>`,
+    ir: ['Abrir Contas', () => go('contas')] },
   { id: 'vira', s: 'Contas e cartões', t: 'Dia que vira e dia do pagamento', k: 'fechamento vencimento fatura vira melhor dia de compra',
     h: `<p><b>Dia que vira</b> é o fechamento da fatura: compras até esse dia entram na fatura atual; depois dele, na próxima. <b>Dia do pagamento</b> é o vencimento.</p>
       <p>Esses dois dias decidem em que mês do orçamento cada compra conta. Confira no app do banco e acerte em Contas, tocando no cartão.</p>
