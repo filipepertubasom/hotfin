@@ -124,6 +124,18 @@ main{flex:1;padding:4px 15px 118px}
 .split .out-b{border-top-color:var(--out)}
 .split .ac-b{border-top-color:var(--accent)}
 
+/* ---------- mês passado, este e o próximo ---------- */
+.m3{padding:12px 13px;margin-bottom:11px}
+.m3-g{display:grid;grid-template-columns:repeat(3,1fr);gap:9px}
+.m3-g button{text-align:left;min-width:0;border-top:2px solid var(--line);padding-top:7px}
+.m3-g button.cur{border-top-color:var(--accent)}
+.m3-g .k,.m3-g .v,.m3-g .d{display:block;white-space:nowrap}
+.m3-g .k{font-size:10.5px;color:var(--muted)}
+.m3-g .v{font-family:var(--mono);font-size:14.5px;font-weight:600;letter-spacing:-.03em;margin-top:2px}
+.m3-g .v.neg{color:var(--out)}
+.m3-g .d{font-family:var(--mono);font-size:10px;letter-spacing:-.03em;color:var(--muted);margin-top:2px}
+@media (max-width:374px){.m3-g{gap:7px}.m3-g .v{font-size:12.5px}.m3-g .d{font-size:9px}}
+
 /* ---------- fita ---------- */
 .fita-wrap{margin-top:12px;border-top:1px solid var(--line);padding-top:11px}
 .fita{display:flex;gap:3px;overflow-x:auto;padding-bottom:5px;scrollbar-width:none}

@@ -996,6 +996,30 @@ function wireAvisos(root) {
 }
 
 /* ========================= view: mês ========================= */
+/* Topo da tela inicial: quanto havia nas contas quando o mês passado fechou e quanto
+   deve haver no fim deste mês e do próximo. É sempre em relação a hoje, qualquer que
+   seja o mês escolhido no topo, e usa a mesma conta da guia Projeção. */
+const fechouMes = ym => banks().reduce((s, a) => s + saldoAte(a.id, dateIn(ym, 31)), 0);
+function tresMeses() {
+  const cur = ymOf(todayISO()), ant = shiftYM(cur, -1), p = projetar(2);
+  const f = fechouMes(ant);
+  return [
+    { ym: ant, rot: 'fechou', saldo: f, dif: f - fechouMes(shiftYM(ant, -1)) },
+    { ym: cur, rot: 'previsto', saldo: p[0].fim, dif: p[0].fim - f, atr: p[0].atr },
+    { ym: p[1].ym, rot: 'previsto', saldo: p[1].fim, dif: p[1].fim - p[0].fim }
+  ];
+}
+function tresMesesHTML() {
+  const m = tresMeses(), atr = m[1].atr;
+  return `<div class="card m3">
+    <div class="sect-h"><h2>Nas contas no fim do mês</h2><button class="link" id="m3-proj">ver 12 meses</button></div>
+    <div class="m3-g">${m.map((x, i) => `<button data-m3="${x.ym}"${i === 1 ? ' class="cur"' : ''} aria-label="${ymLabel(x.ym)}, ${x.rot} ${money(x.saldo)}">
+      <span class="k">${ymShort(x.ym)} · ${x.rot}</span>
+      <span class="v${x.saldo < 0 ? ' neg' : ''}">${bare(x.saldo)}</span>
+      <span class="d">${comSinal(x.dif) || '0,00'} no mês</span></button>`).join('')}</div>
+    ${atr ? `<p class="note">${ymShort(m[1].ym)} inclui ${comSinal(atr)} em atrasados de meses anteriores, ainda sem baixa.</p>` : ''}
+  </div>`;
+}
 function renderMes() {
   const list = txOfMonth(state.ym);
   const t = totals(list);
@@ -1104,6 +1128,7 @@ function renderMes() {
     </div>`;
 
   $('#v-mes').innerHTML = `
+    ${tresMesesHTML()}
     ${avisosHTML()}
     ${PEND ? `<button class="pendbar" id="pend-open"><span><b>${PEND}</b> pendência${PEND > 1 ? 's' : ''} de configuração: o que falta ajustar para os números ficarem certos</span><span class="link">ver</span></button>` : ''}
     <div class="card hero">
@@ -1170,6 +1195,8 @@ function renderMes() {
   $('#res-edit')?.addEventListener('click', () => editReservaMes(state.ym));
   $('#v-mes').querySelectorAll('[data-ver]').forEach(b => b.onclick = () => { state.filtro = b.dataset.ver; state.selDay = 0; go('extrato'); });
   wireAvisos($('#v-mes'));
+  $('#m3-proj').onclick = () => go('projecao');
+  $('#v-mes').querySelectorAll('[data-m3]').forEach(b => b.onclick = () => { state.ym = b.dataset.m3; state.selDay = 0; render(); });
   $('#res-open')?.addEventListener('click', () => openReserva(state.ym));
   $('#pend-open')?.addEventListener('click', openPendencias);
   $('#v-mes').querySelectorAll('[data-proj]').forEach(b => b.onclick = () => openProj(byId(b.dataset.proj)));
