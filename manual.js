@@ -21,6 +21,8 @@ const MANUAL = [
     h: `<p><b>iPhone (Safari):</b> abra o endereço da Caderneta, toque em Compartilhar (o quadrado com a seta) e em <b>Adicionar à Tela de Início</b>.</p>
       <p><b>Android (Chrome):</b> abra o endereço, toque no menu ⋮ e em <b>Instalar app</b> ou <b>Adicionar à tela inicial</b>.</p>
       <p>Depois disso, abra sempre pelo ícone: o app fica em tela cheia e funciona sem internet.</p>` },
+  { id: 'voltar', s: 'O básico', t: 'Voltar e sair no Android', k: 'voltar gesto botão sair fechar android tela anterior',
+    h: `<p>O gesto ou botão de voltar do Android fecha a tela aberta ou leva à guia de antes. Na guia Mês, o app pergunta se você quer sair: volte mais uma vez para sair, ou toque em <b>Continuar no app</b>.</p>` },
   { id: 'guias', s: 'O básico', t: 'O que tem em cada guia', k: 'menu navegação barra abas guias telas engrenagem setas',
     h: `<ul class="passos"><li><b>Mês:</b> resumo do mês, avisos, cartões, projetos e para onde foi o dinheiro.</li>
       <li><b>Extrato:</b> todos os lançamentos do mês, com busca e filtros.</li>

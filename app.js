@@ -748,8 +748,9 @@ const state = { tab: 'mes', ym: todayISO().slice(0, 7), ...SEM_FILTRO };
 const TITLES = { mes: 'Mês', extrato: 'Extrato', projecao: 'Projeção', contas: 'Contas', ajustes: 'Ajustes', ajuda: 'Ajuda' };
 
 /* abre o Extrato só com o filtro pedido, sem sobrar nada da busca anterior */
-function abrirExtrato(filtro = {}) { Object.assign(state, SEM_FILTRO, filtro); go('extrato'); }
-function go(tab) {
+function abrirExtrato(filtro = {}) { lembrarTela('extrato'); Object.assign(state, SEM_FILTRO, filtro); go('extrato', true); }
+function go(tab, lembrei) {
+  if (!lembrei) lembrarTela(tab);
   state.tab = tab;
   document.querySelectorAll('nav.tabs button[data-tab]').forEach(b =>
     b.setAttribute('aria-current', b.dataset.tab === tab ? 'page' : 'false'));
@@ -760,6 +761,62 @@ function go(tab) {
   window.scrollTo({ top: 0 });
   render();
 }
+
+/* ---------- voltar do Android ---------- */
+/* O gesto (ou botão) de voltar anda no histórico do navegador. O app deixa entradas
+   de sobra nesse histórico: cada volta gasta uma, e aqui ela vira "fechar a tela
+   aberta" ou "ir para a guia de antes". Na guia Mês, sem nada aberto, pergunta antes
+   de sair e esvazia o histórico; aí a próxima volta sai do app pelo próprio Android.
+   As entradas são repostas num toque, porque o Chrome pula as criadas sem toque. */
+const ANDROID = /Android/i.test(navigator.userAgent);
+const VOLTAS = 15;
+const TELAS = [];   /* guias por onde a pessoa passou, com o mês e o filtro que estavam */
+let _saida = false, _calado = false;
+function lembrarTela(vai) {
+  if (vai === state.tab) return;
+  if (vai === 'mes') { TELAS.length = 0; return; }   /* a guia Mês é o começo do app */
+  TELAS.push({ st: { ...state }, y: window.scrollY });
+  if (TELAS.length > 8) TELAS.shift();
+}
+function reporVoltas() {
+  for (let i = history.state?.cad || 0; i < VOLTAS;) history.pushState({ cad: ++i }, '');
+}
+/* um passo para trás dentro do app; false quando não há para onde voltar */
+function voltarNoApp() {
+  if (_travado) { const b = $('#tv-volta'); if (b) b.click(); return !!b; }
+  if ($('#sheet').classList.contains('on')) { $('#sh-left').onclick(); return true; }
+  const t = TELAS.pop();
+  if (t) { Object.assign(state, t.st); go(t.st.tab, true); window.scrollTo({ top: t.y }); return true; }
+  if (state.tab !== 'mes') { go('mes'); return true; }
+  return false;
+}
+function perguntarSaida() {
+  _saida = true;
+  const n = CFG.scriptUrl ? Object.keys(DIRTY).length : 0;
+  openSheet({
+    title: 'Sair da Caderneta?', left: 'Ficar', onLeft: ficar,
+    html: `<p class="note" style="margin:0 2px 14px;font-size:13px">Para sair, <b>volte mais uma vez</b>. O que você lançou já está salvo neste celular.${n
+      ? ` ${n} alteraç${n > 1 ? 'ões ainda não foram' : 'ão ainda não foi'} para o outro celular: ${n > 1 ? 'elas vão' : 'ela vai'} quando você abrir o app de novo.` : ''}</p>
+      <button class="btn" id="sai-nao">Continuar no app</button><div style="height:8px"></div>`,
+    after: () => { $('#sai-nao').onclick = ficar; }
+  });
+  function ficar() { _saida = false; closeSheet(); }
+}
+function ligarVoltar() {
+  if (!ANDROID) return;
+  addEventListener('click', reporVoltas, true);
+  addEventListener('popstate', () => {
+    if (_calado) { _calado = false; return; }
+    if (voltarNoApp()) return;
+    if (!_travado) perguntarSaida();
+    const i = history.state?.cad || 0;
+    if (i) { _calado = true; history.go(-i); }
+  });
+  /* saiu com a pergunta na tela: na volta, o app abre limpo */
+  document.addEventListener('visibilitychange', () => { if (document.hidden && _saida) { _saida = false; closeSheet(); } });
+  reporVoltas();
+}
+
 let PEND = 0;   /* pendências de configuração, contadas a cada render */
 function render() {
   try { PEND = pendencias().length; } catch (e) { console.error(e); PEND = 0; }
@@ -2432,7 +2489,7 @@ function closeSheet() {
   }, 0);
 }
 let _aoFechar = null;   /* para onde voltar quando a tela atual fechar */
-$('#scrim').onclick = closeSheet;
+$('#scrim').onclick = () => { _saida = false; closeSheet(); };
 
 function askText(title, value, hint, onSave) {
   openSheet({
@@ -3573,7 +3630,7 @@ migrarFaturas();    /* antes dos projetos: o orçamento do projeto usa o mês de
 migrarProjetos();
 
 /* pela barra de baixo a guia abre limpa; o filtro só vale enquanto se está no Extrato */
-document.querySelectorAll('nav.tabs button[data-tab]').forEach(b => b.onclick = () => { Object.assign(state, SEM_FILTRO); go(b.dataset.tab); });
+document.querySelectorAll('nav.tabs button[data-tab]').forEach(b => b.onclick = () => { lembrarTela(b.dataset.tab); Object.assign(state, SEM_FILTRO); go(b.dataset.tab, true); });
 if (!CFG.ajudaVista) document.querySelector('nav.tabs button[data-tab="ajuda"]')?.classList.add('novo');
 $('#fab').onclick = () => openEntry(null);
 $('#gear').onclick = () => go('ajustes');
@@ -3585,6 +3642,7 @@ addEventListener('keydown', e => { if (e.key === 'Escape') closeSheet(); });
 trancar();   /* PIN ao abrir: a tela de bloqueio fica por cima de tudo */
 const invited = readInvite();
 render();
+ligarVoltar();
 
 if ('serviceWorker' in navigator) addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => { }));
 if (CFG.scriptUrl) {
