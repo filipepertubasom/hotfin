@@ -27,7 +27,8 @@ const futurosDe = id => txs().filter(t => isDone(t) && t.date > todayISO() && ef
 /* linha embaixo do nome da conta, na guia Contas */
 function resumoConferencia(id) {
   const c = ultimaConf(id), fut = futurosDe(id).reduce((s, t) => s + efeitoConta(t, id), 0);
-  return (c ? `conferida ${haDias(c.date)}` : 'ainda não conferida') + (fut ? ` · inclui ${comSinal(fut)} com data futura` : '');
+  const oc = byId(id)?.oculta ? ' · não aparece ao lançar' : '';
+  return (c ? `conferida ${haDias(c.date)}` : 'ainda não conferida') + (fut ? ` · inclui ${comSinal(fut)} com data futura` : '') + oc;
 }
 
 /* ========================= extrato da conta ========================= */
@@ -35,7 +36,7 @@ function linhaConta(t, id) {
   const e = efeitoConta(t, id);
   const sub = [t.kind === 'in' || t.kind === 'out' ? (t.note ? catName(t.cat) : '') : t.note, t.who].filter(Boolean).join(' · ');
   return `<button class="row" data-ct="${t.id}">
-    <span class="mid"><span class="t1" style="display:block">${esc(nomeTx(t))}</span><span class="t2" style="display:block">${esc(sub)}</span></span>
+    <span class="mid"><span class="t1" style="display:block">${esc(nomeTx(t))}</span><span class="t2" style="display:block">${esc(sub)}</span>${registroHTML(t)}</span>
     <span class="amt ${e < 0 ? 'o' : 'i'}">${comSinal(e)}</span></button>`;
 }
 function extratoConta(id, ym) {

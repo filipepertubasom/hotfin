@@ -93,7 +93,7 @@ const MANUAL = [
   { id: 'dias', s: 'Guia Mês', t: 'Os dias do mês', k: 'colunas gráfico dia filtrar barras',
     h: `<p>Cada coluna é um dia do mês. Toque num dia para ver só os lançamentos dele, e em <b>ver o mês</b> para voltar.</p>` },
   { id: 'paraonde', s: 'Guia Mês', t: 'Para onde foi', k: 'categorias gastos porcentagem onde gastei',
-    h: `<p>Lista as categorias do mês com o total gasto em cada uma e quanto ela representa dos gastos do mês.</p>` },
+    h: `<p>Lista as categorias do mês com o total gasto em cada uma e quanto ela representa dos gastos do mês. Toque numa categoria para ver no Extrato os lançamentos que formam o total.</p>` },
 
   /* ---------------- orçamento ---------------- */
   { id: 'categorias', s: 'Orçamento', t: 'Categorias e limites', k: 'limite teto orçamento categoria criar renomear entrada gasto',
@@ -119,7 +119,8 @@ const MANUAL = [
   /* ---------------- contas e cartões ---------------- */
   { id: 'contas', s: 'Contas e cartões', t: 'Cadastrar conta ou cartão', k: 'banco conta corrente poupança novo cartão adicionar saldo inicial limite',
     h: `<p>Na guia <b>Contas</b>, toque em <b>Adicionar conta ou cartão</b>.</p>
-      <p>Para conta, informe o <b>saldo inicial</b>. Para cartão, o <b>dia que vira</b>, o <b>dia do pagamento</b> e, se quiser, o limite.</p>`,
+      <p>Para conta, informe o <b>saldo inicial</b>. Para cartão, o <b>dia que vira</b>, o <b>dia do pagamento</b> e, se quiser, o limite.</p>
+      <p>Não usa mais uma conta? Em <b>Editar conta</b>, marque <b>Não</b> em <b>Aparece ao lançar</b>.</p>`,
     ir: ['Abrir Contas', () => go('contas')] },
   { id: 'juntar', s: 'Contas e cartões', t: 'Juntar duas contas que são a mesma', k: 'juntar unir mesclar conta repetida duplicada mesma conta corrente banco',
     h: `<p>Se o app tem duas contas que no banco são uma só, junte em vez de remover: remover deixa os lançamentos dela fora do saldo.</p>
@@ -152,7 +153,11 @@ const MANUAL = [
   /* ---------------- extrato e projeção ---------------- */
   { id: 'extrato', s: 'Extrato e Projeção', t: 'Buscar e filtrar no Extrato', k: 'buscar procurar pesquisar filtro previsto realizado pessoa lançamentos',
     h: `<p>Na guia <b>Extrato</b>, a busca procura em categoria, conta, observação e projeto. Os filtros mostram <b>Tudo</b>, só <b>Previsto</b> ou só <b>Realizado</b>, e o que cada pessoa lançou.</p>
-      <p>Vale para o mês escolhido no topo.</p>` },
+      <p>Vale para o mês escolhido no topo. O filtro vale enquanto você está no Extrato: ao sair e voltar pela barra de baixo, ele abre limpo.</p>
+      <p>Embaixo de cada lançamento aparece quando ele foi lançado e por quem. Nos mais antigos, aparece a primeira alteração conhecida.</p>` },
+  { id: 'replanejar', s: 'Extrato e Projeção', t: 'Recebi ou paguei só uma parte', k: 'parcial restante falta receber pagar duplicar replanejar nova data copiar repetir lançamento',
+    h: `<p>Dê baixa no previsto com o valor que de fato entrou ou saiu. Se for menor, o app pergunta se o resto ainda vai acontecer: escolha a nova data e ele cria um previsto só com o que falta.</p>
+      <p>O mesmo vale ao editar um previsto e diminuir o valor. Para copiar um lançamento inteiro, abra-o e toque em <b>Duplicar para outra data</b>.</p>` },
   { id: 'projecao', s: 'Extrato e Projeção', t: 'Projeção dos próximos meses', k: 'futuro previsão saldo esperado pior mês 12 meses',
     h: `<p>Parte do saldo de hoje nas contas e aplica tudo o que está previsto, mês a mês, pelos próximos 12 meses. Mostra o <b>pior mês</b> e o saldo esperado no fim de cada mês.</p>
       <p>O mês atual inclui os <b>atrasados</b>: previstos sem baixa e faturas em aberto de meses anteriores, até 90 dias atrás.</p>
