@@ -2831,6 +2831,7 @@ function openAcct(a, voltar) {
     t: 'acct', name: '', kind: 'conta', openCents: 0, closeDay: 28, dueDay: 5,
     limitCents: 0, ord: accts().length, deleted: false
   };
+  const juncao = a ? juncoesDe(a.id)[0] : null;
 
   openSheet({
     title: isNew ? 'Nova conta' : 'Editar conta', right: 'Salvar', onRight: save,
@@ -2844,10 +2845,16 @@ function openAcct(a, voltar) {
       <div id="a-extra"></div>
       <button class="btn" id="a-save">Salvar</button>
       ${!isNew && a.kind !== 'cartao' && banks().length > 1 ? '<button class="btn ghost" id="a-junta">É a mesma que outra conta: juntar</button>' : ''}
+      ${juncao ? `<button class="btn ghost" id="a-desj">Desfazer a junção com ${esc(acctName(juncao.sai))}</button>` : ''}
       ${isNew ? '' : '<button class="btn danger" id="a-del">Remover</button>'}
       <div style="height:8px"></div>`,
     after: () => {
       paint();
+      $('#a-desj')?.addEventListener('click', () => {
+        const nome = acctName(juncao.sai);
+        if (!confirm(`Desfazer a junção? ${nome} volta a existir, com os lançamentos que eram dela.`)) return;
+        desfazerJuntar(juncao); closeSheet(); render(); toast(`${nome} voltou.`);
+      });
       $('#a-junta')?.addEventListener('click', () => juntarContas(a.id, () => openAcct(byId(a.id), voltar)));
       $('#aseg').querySelectorAll('button').forEach(b => b.onclick = () => {
         d.kind = b.dataset.k;

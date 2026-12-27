@@ -353,7 +353,11 @@ function planoJuntar(sai, fica) {
   return { mudam, entre, a, b, inicial: b || a, efeito };
 }
 function aplicarJuntar(sai, fica, inicial) {
-  const { mudam, entre } = planoJuntar(sai, fica), A = byId(sai), B = byId(fica);
+  const { mudam, entre } = planoJuntar(sai, fica), A = byId(sai), B = byId(fica), confs = confsDe(sai), ids = l => l.map(x => x.id);
+  /* guarda o que mudou, para o Desfazer: importar a cópia em JSON não volta lançamento alterado depois dela */
+  const rid = 'junta-' + sai, reg = { id: rid, t: 'junta', sai, fica, at: now(), inicial, openAntes: B.openCents || 0, ordAntes: B.ord ?? 0,
+    acct: ids(mudam.filter(t => t.acct === sai)), to: ids(mudam.filter(t => t.to === sai)), pago: ids(mudam.filter(t => t.pagoCartao?.conta === sai)),
+    entre: ids(entre), confs: ids(confs), updatedAt: byId(rid)?.updatedAt || 0, deleted: false };
   for (const t of mudam) {
     if (t.acct === sai) t.acct = fica;
     if (t.to === sai) t.to = fica;
@@ -363,9 +367,24 @@ function aplicarJuntar(sai, fica, inicial) {
   B.openCents = inicial;
   B.ord = Math.min(A.ord ?? 0, B.ord ?? 0);   /* se a que sai era a primeira, a que fica passa a ser a sugerida ao lançar */
   A.deleted = true;
-  const confs = confsDe(sai); confs.forEach(c => { c.deleted = true; });
-  putMany([...mudam, ...entre, B, A, ...confs]);
+  confs.forEach(c => { c.deleted = true; });
+  putMany([...mudam, ...entre, B, A, ...confs, reg]);
   return mudam.length;
+}
+/* junções feitas numa conta, da mais nova para a mais antiga */
+const juncoesDe = id => all('junta').filter(j => j.fica === id && byId(j.sai)?.deleted).sort((a, b) => b.at - a.at);
+/* volta só o que a junção mudou e ainda está na conta que ficou; o que foi lançado
+   ou trocado de conta depois continua como está */
+function desfazerJuntar(j) {
+  const A = byId(j.sai), B = byId(j.fica), muda = new Set();
+  const volta = (l, f) => l.forEach(i => { const t = byId(i); if (t && f(t)) muda.add(t); });
+  volta(j.acct, t => t.acct === j.fica && (t.acct = j.sai, true));
+  volta(j.to, t => t.to === j.fica && (t.to = j.sai, true));
+  volta(j.pago, t => t.pagoCartao?.conta === j.fica && (t.pagoCartao = { ...t.pagoCartao, conta: j.sai }, true));
+  volta([...j.entre, ...j.confs], t => t.deleted && !(t.deleted = false));
+  if ((B.openCents || 0) === j.inicial) B.openCents = j.openAntes;
+  B.ord = j.ordAntes; A.deleted = false; j.deleted = true;
+  putMany([...muda, A, B, j]);
 }
 function juntarContas(sai, voltar) {
   const A = byId(sai), outras = banks().filter(x => x.id !== sai);
@@ -389,16 +408,14 @@ function juntarContas(sai, voltar) {
             <input id="jc-ini" type="text" inputmode="decimal" value="${fmtCents(p.inicial)}">
             <p class="note">${p.a && p.b ? `As duas têm saldo inicial: ${esc(A.name)} ${money(p.a)} e ${esc(B.name)} ${money(p.b)}. Como é a mesma conta, vale um só: sugeri o de ${esc(B.name)}.`
               : p.a || p.b ? `Só ${esc(p.b ? B.name : A.name)} tinha saldo inicial, então mantive esse.` : 'Nenhuma das duas tem saldo inicial.'}</p></div>
-          <button class="btn ghost" id="jc-copia">Baixar uma cópia antes</button>
           <button class="btn" id="jc-ok">Juntar em ${esc(B.name)}</button>
-          <p class="note">Vale para todos os celulares deste orçamento. Para desfazer, só com a cópia em JSON ou lançamento por lançamento.</p>` : ''}
+          <p class="note">Vale para todos os celulares deste orçamento. Se errar, dá para desfazer em Editar conta, em ${esc(B.name)}.</p>` : ''}
         <div style="height:8px"></div>`,
       after: () => {
         $('#jc-para').querySelectorAll('[data-jc]').forEach(b => b.onclick = () => { fica = b.dataset.jc; desenha(); });
         if (!p) return;
         const conta = () => { $('#jc-saldo').textContent = money(toCentsBR($('#jc-ini').value) + p.efeito); };
         $('#jc-ini').oninput = conta; conta();
-        $('#jc-copia').onclick = () => { doExport(); toast('Cópia baixada.'); };
         $('#jc-ok').onclick = () => {
           if (!confirm(`Juntar ${A.name} em ${B.name}? ${p.mudam.length} lançamento${p.mudam.length === 1 ? ' muda' : 's mudam'} de conta.`)) return;
           const n = aplicarJuntar(sai, fica, toCentsBR($('#jc-ini').value));

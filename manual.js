@@ -121,8 +121,9 @@ const MANUAL = [
     h: `<p>Se o app tem duas contas que no banco são uma só, junte em vez de remover: remover deixa os lançamentos dela fora do saldo.</p>
       <ol class="passos"><li>Em <b>Contas</b>, toque na conta que vai sair e em <b>Editar conta</b>.</li>
       <li>Toque em <b>É a mesma que outra conta: juntar</b> e escolha a que fica.</li>
-      <li>Baixe a cópia, confira o saldo inicial e confirme.</li></ol>
-      <p>Os lançamentos, inclusive os previstos, passam para a conta que fica. Transferências entre as duas são excluídas. Depois, use <b>Conferir com o banco</b>.</p>`,
+      <li>Confira o saldo inicial e confirme.</li></ol>
+      <p>Os lançamentos, inclusive os previstos, passam para a conta que fica. Transferências entre as duas são excluídas. Depois, use <b>Conferir com o banco</b>.</p>
+      <p>Se juntou errado, abra a conta que ficou, toque em <b>Editar conta</b> e em <b>Desfazer a junção</b>.</p>`,
     ir: ['Abrir Contas', () => go('contas')] },
   { id: 'vira', s: 'Contas e cartões', t: 'Dia que vira e dia do pagamento', k: 'fechamento vencimento fatura vira melhor dia de compra',
     h: `<p><b>Dia que vira</b> é o fechamento da fatura: compras até esse dia entram na fatura atual; depois dele, na próxima. <b>Dia do pagamento</b> é o vencimento.</p>
