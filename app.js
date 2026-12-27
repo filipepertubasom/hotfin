@@ -10,7 +10,7 @@
 'use strict';
 
 /* a cada publicação: mudar aqui e o nome do cache no sw.js */
-const VERSAO = { n: '19', data: '27/12/2026' };
+const VERSAO = { n: '20', data: '27/12/2026' };
 const versaoTexto = () => `Versão ${VERSAO.n} · ${VERSAO.data}`;
 
 /* ========================= util ========================= */
@@ -1144,28 +1144,28 @@ function wireAvisos(root) {
 }
 
 /* ========================= view: mês ========================= */
-/* Topo da tela inicial: quanto havia nas contas quando o mês passado fechou e quanto
-   deve haver no fim deste mês e do próximo. É sempre em relação a hoje, qualquer que
-   seja o mês escolhido no topo, e usa a mesma conta da guia Projeção. */
+/* Topo da tela inicial: quanto há nas contas no fim do mês escolhido, do anterior e
+   do seguinte. Mês que já passou mostra como fechou; o atual e os próximos usam a
+   mesma conta da guia Projeção. */
 const fechouMes = ym => banks().reduce((s, a) => s + saldoAte(a.id, dateIn(ym, 31)), 0);
-function tresMeses() {
-  const cur = ymOf(todayISO()), ant = shiftYM(cur, -1), p = projetar(2);
-  const f = fechouMes(ant);
-  return [
-    { ym: ant, rot: 'fechou', saldo: f, dif: f - fechouMes(shiftYM(ant, -1)) },
-    { ym: cur, rot: 'previsto', saldo: p[0].fim, dif: p[0].fim - f, atr: p[0].atr },
-    { ym: p[1].ym, rot: 'previsto', saldo: p[1].fim, dif: p[1].fim - p[0].fim }
-  ];
+function tresMeses(ym = state.ym) {
+  const cur = ymOf(todayISO()), k = ymDiff(cur, ym);
+  const p = k >= -1 ? projetar(k + 2) : [];
+  const fim = m => { const i = ymDiff(cur, m); return i < 0 ? fechouMes(m) : p[i].fim; };
+  return [-1, 0, 1].map(d => {
+    const m = shiftYM(ym, d), saldo = fim(m);
+    return { ym: m, rot: m < cur ? 'fechou' : 'previsto', saldo, dif: saldo - fim(shiftYM(m, -1)), atr: m === cur ? p[0].atr : 0 };
+  });
 }
 function tresMesesHTML() {
-  const m = tresMeses(), atr = m[1].atr;
+  const m = tresMeses(), com = m.find(x => x.atr);
   return `<div class="card m3">
     <div class="sect-h"><h2>Nas contas no fim do mês</h2><button class="link" id="m3-proj">ver 12 meses</button></div>
     <div class="m3-g">${m.map((x, i) => `<button data-m3="${x.ym}"${i === 1 ? ' class="cur"' : ''} aria-label="${ymLabel(x.ym)}, ${x.rot} ${money(x.saldo)}">
       <span class="k">${ymShort(x.ym)} · ${x.rot}</span>
       <span class="v${x.saldo < 0 ? ' neg' : ''}">${bare(x.saldo)}</span>
       <span class="d">${comSinal(x.dif) || '0,00'} no mês</span></button>`).join('')}</div>
-    ${atr ? `<p class="note">${ymShort(m[1].ym)} inclui ${comSinal(atr)} em atrasados de meses anteriores, ainda sem baixa.</p>` : ''}
+    ${com ? `<p class="note">${ymShort(com.ym)} inclui ${comSinal(com.atr)} em atrasados de meses anteriores, ainda sem baixa.</p>` : ''}
   </div>`;
 }
 function renderMes() {
@@ -1225,6 +1225,8 @@ function renderMes() {
   const projRest = projRestante(state.ym);
   const sobra = orcIn - orcOut - restante - projRest;
   const fm = fluxoMensais(state.ym);
+  /* sempre o de hoje, qualquer que seja o mês escolhido; é o valor para comparar com o banco */
+  const saldoHoje = banks().reduce((s, a) => s + saldoAte(a.id, td), 0), futHoje = saldoContas() - saldoHoje;
 
   const resHTML = res ? `
     <div class="sect">
@@ -1282,6 +1284,8 @@ function renderMes() {
     <div class="card hero">
       <div class="lbl">Realizado em ${ymLabel(state.ym)}</div>
       <div class="big num ${t.net < 0 ? 'neg' : 'pos'}">${money(t.net)}</div>
+      <button class="hoje" id="saldo-hoje"><span>Saldo hoje nas contas${futHoje ? `<em>sem ${comSinal(futHoje)} com data futura</em>` : ''}</span>
+        <span class="num ${saldoHoje < 0 ? 'neg' : ''}">${money(saldoHoje)} ›</span></button>
       <div class="split">
         <div class="in-b"><div class="k">Entrou</div><div class="v">${bare(t.in)}</div></div>
         <div class="out-b"><div class="k">Saiu</div><div class="v">${bare(t.out)}</div></div>
@@ -1343,6 +1347,7 @@ function renderMes() {
   $('#v-mes').querySelectorAll('[data-ver]').forEach(b => b.onclick = () => abrirExtrato({ filtro: b.dataset.ver }));
   $('#v-mes').querySelectorAll('[data-catx]').forEach(b => b.onclick = () => abrirExtrato({ cat: b.dataset.catx }));
   wireAvisos($('#v-mes'));
+  $('#saldo-hoje').onclick = () => go('contas');
   $('#m3-proj').onclick = () => go('projecao');
   $('#v-mes').querySelectorAll('[data-m3]').forEach(b => b.onclick = () => { state.ym = b.dataset.m3; state.selDay = 0; render(); });
   $('#res-open')?.addEventListener('click', () => openReserva(state.ym));

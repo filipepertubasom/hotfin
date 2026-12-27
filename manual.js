@@ -83,11 +83,12 @@ const MANUAL = [
 
   /* ---------------- mês ---------------- */
   { id: 'tresmeses', s: 'Guia Mês', t: 'Nas contas no fim do mês', k: 'projeção tela inicial mês passado fechou anterior próximo mês previsto saldo fim',
-    h: `<p>No topo da guia <b>Mês</b> você vê quanto havia nas contas quando o mês passado <b>fechou</b> e quanto está <b>previsto</b> para o fim deste mês e do próximo.</p>
-      <p>Embaixo de cada valor está quanto o saldo sobe ou desce no mês. É a mesma conta da guia Projeção: parte do saldo de hoje e aplica previstos, faturas, reserva, projetos e atrasados.</p>
-      <p>O valor do mês passado depende de as contas estarem conferidas. Toque num mês para abrir o resumo dele.</p>` },
+    h: `<p>No topo da guia <b>Mês</b> você vê quanto há nas contas no fim do mês escolhido, do anterior e do seguinte. Mês que já passou mostra como <b>fechou</b>; o atual e os próximos, o que está <b>previsto</b>.</p>
+      <p>Embaixo de cada valor está quanto o saldo sobe ou desce no mês. O previsto é a mesma conta da guia Projeção: parte do saldo de hoje e aplica previstos, faturas, reserva, projetos e atrasados.</p>
+      <p>Os meses que já fecharam dependem de as contas estarem conferidas. Toque num mês, ou use as setas do topo, para mudar.</p>` },
   { id: 'resumo', s: 'Guia Mês', t: 'Resumo do mês', k: 'realizado entrou saiu sobra prevista receitas despesas orçado topo',
     h: `<p>Na guia <b>Mês</b>, <b>Realizado</b> é o que já entrou menos o que já saiu. <b>Entrou</b> e <b>Saiu</b> mostram cada lado, e <b>Sobra prevista</b> conta também o que ainda está previsto.</p>
+      <p><b>Saldo hoje nas contas</b> é quanto deveria haver no banco agora, somando as contas, qualquer que seja o mês escolhido. Toque para abrir Contas e conferir.</p>
       <p>Em <b>Receitas</b> e <b>Despesas</b> você vê o realizado contra o orçado do mês; logo abaixo, o que resta da reserva, a sobra e o fluxo + mensais.</p>` },
   { id: 'sobra', s: 'Guia Mês', t: 'Sobra para guardar ou investir', k: 'sobra guardar investir economizar livre saldo final',
     h: `<p>É o que fica livre no mês: receitas orçadas menos despesas orçadas, menos o que ainda está reservado para outras despesas e para projetos.</p>
